@@ -1,0 +1,150 @@
+# tclaude
+
+Run [Claude Code](https://claude.com/claude-code) in named tmux sessions with Remote Control on, so you can carry on from claude.ai or the Claude app. Sessions come back after a reboot, resuming their conversation, and a Telegram bot can start, stop and list them.
+
+```
+$ tclaude add api my-api
+Started api in ~/repo/my-api
+Remote Control: https://claude.ai/code/session_01AbC...
+
+$ tclaude ls
+NAME  FOLDER          STATE           CREATED           REMOTE CONTROL
+api   ~/repo/my-api   running (idle)  2026-12-09 22:00  https://claude.ai/code/session_01AbC...
+```
+
+## Install
+
+System-wide (program in `/opt/tclaude`, available to all users as `tclaude`):
+
+```sh
+curl -fsSL https://github.com/zharfanug/tclaude/releases/latest/download/install.sh | sudo sh
+```
+
+Current user only (installs to `~/.local/tclaude`):
+
+```sh
+curl -fsSL https://github.com/zharfanug/tclaude/releases/latest/download/install.sh | sh
+```
+
+No curl? Use `wget -qO- <url> | sh` instead.
+
+The installer uses the bash build when bash is available and the POSIX `sh` build otherwise, and verifies the download against its published SHA-256 checksum.
+
+Either way, settings and sessions belong to the user who runs `tclaude`, in `~/.local/tclaude`, and the service is a systemd user service. Run `tclaude` as yourself, not as root.
+
+Requirements:
+- `tmux` and `claude` (logged in)
+- `python3`, version 3.7 or newer. Only the standard library is used: no pip and no virtualenv.
+- systemd for the service (restore at boot, Telegram bot)
+
+## Quick start
+
+```sh
+tclaude config                   # bot token, chat id, base folder, Claude flags
+tclaude start                    # service: Telegram bot + restore at boot
+sudo loginctl enable-linger $USER   # keep it running when you log out, and start it at boot
+tclaude add api my-api           # ~/repo/my-api if the base folder is ~/repo
+```
+
+## Usage
+
+```
+tclaude add NAME [PATH] [-- CLAUDE_FLAGS...]
+tclaude rm NAME
+tclaude ls
+tclaude status [NAME]
+tclaude restore [NAME...]
+tclaude config [-k TOKEN] [-c CHAT] [-u IDS] [-b DIR] [-a FLAGS]
+tclaude start | stop
+```
+
+| Command | Description |
+|---|---|
+| `add NAME [PATH]` | Start tmux session `NAME` in `PATH` running `claude -n NAME --remote-control NAME`, and print the Remote Control link. A `PATH` that doesn't start with `/` is inside the base folder; no `PATH` means the base folder. Flags after `--` are passed to `claude`, on top of the configured ones |
+| `rm NAME` | End Claude and the tmux session `NAME` |
+| `ls` | List sessions: folder, state, when created, Remote Control link |
+| `status` | The service, bot settings and sessions |
+| `status NAME` | Details of one session: folder, state, Claude process, conversation id, Remote Control link, permission mode, last prompt and last reply |
+| `restore [NAME...]` | Bring back sessions whose tmux session is gone, resuming their conversation. Also restarts Claude in a session where it has exited |
+| `config` | Change settings (see below) |
+| `start` | Enable and (re)start the service `tclaude.service` |
+| `stop` | Stop and disable the service. Sessions keep running |
+| `-x` | Run the service in the foreground |
+| `-U` | Update to the latest release |
+| `-v`, `--version` | Show the version |
+| `-h`, `--help` | Show help |
+
+Session names may contain letters, digits, `-` and `_`, up to 32 characters.
+
+tclaude only ever touches tmux sessions it started itself (they are tagged), so your own tmux sessions are safe.
+
+### Settings
+
+`tclaude config` with no options asks for each setting; press Enter to keep the current value, or `-` to clear it. With options it changes only the settings given:
+
+| Option | Setting |
+|---|---|
+| `-k TOKEN` | Telegram bot token from [@BotFather](https://t.me/BotFather). `-k -` reads it from stdin. It is checked with Telegram before it's saved |
+| `-c CHAT` | Chat id the bot listens to and answers in |
+| `-u IDS` | Only these Telegram user ids may use the bot, comma separated. Empty (default): anyone in the chat |
+| `-b DIR` | Base folder, default your home folder |
+| `-a FLAGS` | Claude flags for new sessions, default `--permission-mode auto` |
+
+Settings are saved in `~/.local/tclaude/conf/tclaude.conf` (mode 600). A running service is restarted with the new settings.
+
+## Telegram bot
+
+With a bot token and chat id set, the service answers these commands in that chat:
+
+| Command | Description |
+|---|---|
+| `/add NAME [PATH]` | Start a session; replies with the Remote Control link |
+| `/rm NAME` | End a session |
+| `/ls` | List sessions |
+| `/status NAME` | Details of a session, with its last prompt and reply |
+| `/restore [NAME]` | Bring back stopped sessions |
+| `/help` | The list of commands |
+
+For safety:
+- Only the configured chat is answered, and only the allowed users if `-u` is set. Everything else is ignored and logged.
+- From Telegram, only folders inside the base folder can be opened.
+- Flags can't be passed from Telegram: sessions get the configured Claude flags.
+- Commands older than 10 minutes (e.g. sent while the machine was off) are ignored.
+
+To set it up:
+1. Create a bot with [@BotFather](https://t.me/BotFather). It gives you a token like `123456789:AAExample-Token`.
+2. Send the bot a message, or add it to a group and post a message there.
+3. Get the chat id:
+   ```sh
+   curl -s "https://api.telegram.org/bot<TOKEN>/getUpdates"
+   ```
+   Look for `"chat":{"id": ...}` in the response. Use a bot of its own for tclaude: two programs polling the same bot token get in each other's way.
+
+## How it works
+
+- `add` creates a tmux session, types the `claude` command into its shell and waits up to 30 seconds for the Remote Control link. If Claude asks whether to trust the folder, tclaude answers yes, since you chose the folder.
+- Each session's folder, flags and Claude conversation id are saved in `~/.local/tclaude/state/sessions.json`. The service refreshes the conversation id every minute (it changes with `/clear`, for example).
+- When the service starts, e.g. at boot, it brings back every saved session whose tmux session is gone, with `claude --resume <conversation id>`, and announces them in the chat.
+- The service gets your shell's `PATH` when you run `tclaude start`, so it finds the same `claude`. Run `tclaude start` again if that changes.
+- Stopping or restarting the service, or updating tclaude, doesn't stop the sessions.
+
+## Update
+
+```sh
+sudo tclaude -U   # system-wide install; then each user runs: tclaude start
+tclaude -U        # current-user install; the service is restarted automatically
+```
+
+## Uninstall
+
+```sh
+tclaude rm NAME                                   # for each session, see: tclaude ls
+tclaude stop
+rm -f ~/.config/systemd/user/tclaude.service && systemctl --user daemon-reload
+rm -rf ~/.local/tclaude                           # settings and session records
+sudo rm -rf /opt/tclaude /usr/local/bin/tclaude   # system-wide program
+```
+
+## License
+
+[GPL-3.0-or-later](LICENSE)
