@@ -61,7 +61,7 @@ tclaude start | stop
 
 | Command | Description |
 |---|---|
-| `add NAME [PATH]` | Start tmux session `NAME` in `PATH` running `claude -n NAME --remote-control NAME`, and print the Remote Control link. A `PATH` that doesn't start with `/` is inside the base folder; no `PATH` means the base folder. Flags after `--` are passed to `claude`, on top of the configured ones (a `--model` or `--effort` given there wins) |
+| `add NAME [PATH]` | Start tmux session `NAME` in `PATH` running `claude -n NAME --remote-control NAME`, and print the Remote Control link. A `PATH` that doesn't start with `/` is inside the base folder; no `PATH` means the base folder. Flags after `--` are passed to `claude`, on top of the configured ones (a `--permission-mode`, `--model` or `--effort` given there wins) |
 | `rm NAME` | End Claude and the tmux session `NAME` |
 | `ls` | List sessions: folder, state, when created, Remote Control link |
 | `status` | The service, bot settings and sessions |
@@ -90,7 +90,7 @@ tclaude only ever touches tmux sessions it started itself (they are tagged), so 
 | `-c CHAT` | Chat id the bot listens to and answers in |
 | `-u IDS` | Only these Telegram user ids may use the bot, comma separated. Empty (default): anyone in the chat |
 | `-b DIR` | Base folder, default your home folder |
-| `-a FLAGS` | Claude flags for new sessions, default `--permission-mode auto` |
+| `-a FLAGS` | More Claude flags for new sessions, default none |
 
 After these, `tclaude config` asks "Advanced settings? [y/N]". Each one can also be given as an option:
 
@@ -101,6 +101,7 @@ After these, `tclaude config` asks "Advanced settings? [y/N]". Each one can also
 | `--restore-at-boot yes\|no` | Restore sessions when the service starts (default `yes`) |
 | `--trust yes\|no` | Answer yes when Claude asks whether to trust a new folder (default `yes`). With `no`, answer it yourself in `tmux attach -t NAME` |
 | `--link-wait TIME` | How long `add` waits for the Remote Control link (default `30s`) |
+| `--permission-mode MODE` | Claude permission mode for new sessions: `auto` (default), `acceptEdits`, `manual`, `plan`, `dontAsk`, `bypassPermissions`, or `default` (Claude's own setting) |
 | `--model MODEL` | Claude model for new sessions: an alias such as `opus`, `sonnet` or `fable`, or a full model name (default `opus`). `default` leaves it to Claude's own setting |
 | `--effort LEVEL` | Effort level for new sessions: `low`, `medium` (default), `high`, `xhigh`, `max`, or `default` |
 | `--notify EVENTS` | What the bot tells the chat about, comma separated: `restore` (sessions restored at boot, the default), `close` (a session was closed), `exit` (Claude exited but its tmux session is still open), or `none` |

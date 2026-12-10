@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.0 - 2026-12-10
+
+### Changed
+- The permission mode is now an advanced setting, `--permission-mode` (default `auto`, as before), next to the model and effort. The basic Claude flags (`-a`) are now empty by default.
+
+### Compatibility
+- Settings from earlier versions keep working. The next `tclaude config` moves `--permission-mode` out of the Claude flags into the new setting.
+
 ## v1.1.0 - 2026-12-10
 
 ### Added

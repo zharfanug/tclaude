@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# tclaude v1.1.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.2.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 TOOL_NAME=tclaude
 TOOL_REPO=zharfanug/tclaude
-TOOL_VERSION=1.1.0
+TOOL_VERSION=1.2.0
 
 # Logging and colors.
 
@@ -417,7 +417,7 @@ zn_require_python() {
 # -I: ignore PYTHON* variables, user site-packages and the current folder.
 zn_py_exec() {
   exec python3 -I -u - "$@" <<'ZN_PY_EOF'
-# tclaude v1.1.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.2.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import calendar
@@ -922,12 +922,14 @@ URL_RE = re.compile(r'https://claude\.ai/code[^\s"\'<>)\]]*')
 TRUST_RE = re.compile(r'trust (the files in )?this folder|one you trust', re.I)
 TAG = '@tclaude'
 CONF_KEYS = ('token', 'chat', 'users', 'base', 'claude_args',
-             'interval', 'on_close', 'restore_at_boot', 'trust', 'link_wait', 'notify', 'model', 'effort')
-DEFAULT_ARGS = '--permission-mode auto'
+             'interval', 'on_close', 'restore_at_boot', 'trust', 'link_wait', 'notify', 'model', 'effort',
+             'permission_mode')
+DEFAULT_ARGS = ''
 # Advanced settings and their defaults.
 ADVANCED = (('interval', '2m'), ('on_close', 'forget'), ('restore_at_boot', 'yes'),
             ('trust', 'yes'), ('link_wait', '30s'), ('notify', 'restore'),
-            ('model', 'opus'), ('effort', 'medium'))
+            ('model', 'opus'), ('effort', 'medium'), ('permission_mode', 'auto'))
+PERMISSION_MODES = ('acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan', 'default')
 NOTIFY_EVENTS = ('restore', 'close', 'exit')
 CONF = {}             # the settings read by read_conf
 POLL = 10             # getUpdates long-poll seconds (also how fast a stop is seen)
@@ -975,7 +977,7 @@ def read_conf():
         raise ZnFatal('Invalid interval or link_wait in the settings (e.g. 30s, 2m)')
     if conf['interval_s'] < 10:
         raise ZnFatal('interval must be at least 10s')
-    for key, ok in (('on_close', ('forget', 'keep')), ('restore_at_boot', ('yes', 'no')),
+    for key, ok in (('permission_mode', PERMISSION_MODES), ('on_close', ('forget', 'keep')), ('restore_at_boot', ('yes', 'no')),
                     ('trust', ('yes', 'no'))):
         if conf[key] not in ok:
             raise ZnFatal('Invalid %s: %s (%s)' % (key, conf[key], ' or '.join(ok)))
@@ -1305,13 +1307,14 @@ def started_msg(name, path, url, note, verb):
             % (name, screen_tail(name)))
 
 def session_args(conf, extra):
-    """Claude flags of a new session: claude_args, then --model/--effort
-    (unless 'default', or already given), then the extra flags."""
+    """Claude flags of a new session: claude_args, then --permission-mode,
+    --model, --effort (unless 'default', or already given), then the extra
+    flags."""
     base = shlex.split(conf.get('claude_args') or '')
     extra = list(extra or [])
     given = [a.split('=', 1)[0] for a in base + extra]
     out = list(base)
-    for key, flag in (('model', '--model'), ('effort', '--effort')):
+    for key, flag in (('permission_mode', '--permission-mode'), ('model', '--model'), ('effort', '--effort')):
         if conf[key] != 'default' and flag not in given:
             out += [flag, conf[key]]
     return out + extra
@@ -1486,7 +1489,8 @@ def cmd_status_all(conf):
             ('Base folder', short(conf['base'])), ('Claude flags', conf.get('claude_args') or '-'),
             ('Save every', conf['interval']), ('On close', conf['on_close']),
             ('Boot restore', conf['restore_at_boot']), ('Trust folder', conf['trust']),
-            ('Link wait', conf['link_wait']), ('Model', conf['model']), ('Effort', conf['effort']), ('Notify', ', '.join(sorted(conf['notify_set'])) or 'none')]
+            ('Link wait', conf['link_wait']), ('Permissions', conf['permission_mode']),
+            ('Model', conf['model']), ('Effort', conf['effort']), ('Notify', ', '.join(sorted(conf['notify_set'])) or 'none')]
     return '\n'.join('%-13s %s' % (k + ':', v) for k, v in rows) + '\n\n' + cmd_ls(conf)
 
 def cmd_save(conf):
@@ -1815,7 +1819,7 @@ ZN_PY_EOF
 # plus settings and the systemd user service.
 
 SERVICE=tclaude.service
-DEFAULT_ARGS='--permission-mode auto'
+DEFAULT_ARGS=
 NL='
 '
 
@@ -1866,7 +1870,7 @@ Settings:
                     (default, or '-u ""': anyone in the chat)
   -b DIR            Base folder (default: your home folder). From Telegram
                     only folders inside it can be opened
-  -a FLAGS          Claude flags for new sessions (default: $DEFAULT_ARGS)
+  -a FLAGS          More Claude flags for new sessions (default: none)
 
 Advanced settings (config asks for them if you answer y):
   --interval TIME   Save the state of sessions every TIME (default 2m, min 10s)
@@ -1881,6 +1885,10 @@ Advanced settings (config asks for them if you answer y):
   --notify EVENTS   Tell the chat about: restore (default), close (a
                     session was closed), exit (Claude exited, tmux still
                     open); comma separated, or none
+  --permission-mode MODE
+                    Claude permission mode for new sessions: auto (default),
+                    acceptEdits, manual, plan, dontAsk, bypassPermissions,
+                    or default (Claude's own setting)
   --model MODEL     Claude model for new sessions (default opus; 'default'
                     leaves it to Claude's own setting)
   --effort LEVEL    Effort level: low, medium (default), high, xhigh, max,
@@ -1986,6 +1994,7 @@ check_setting() {
       _m=$(printf '%s' "$2" | tr -d '[]')
       case $_m in ''|*[!A-Za-z0-9._:@-]*) die "Invalid model: $2 (an alias like opus, a full model name, or default)" ;; esac
       ;;
+    permission_mode) case $2 in acceptEdits|auto|bypassPermissions|manual|dontAsk|plan|default) ;; *) die "permission mode: auto, acceptEdits, manual, plan, dontAsk, bypassPermissions or default, not '$2'" ;; esac ;;
     effort) case $2 in low|medium|high|xhigh|max|default) ;; *) die "effort: low, medium, high, xhigh, max or default, not '$2'" ;; esac ;;
     on_close) case $2 in forget|keep) ;; *) die "on close: forget or keep, not '$2'" ;; esac ;;
     restore_at_boot|trust) case $2 in yes|no) ;; *) die "$1: yes or no, not '$2'" ;; esac ;;
@@ -2022,6 +2031,7 @@ adv_defaults() {
   [ -n "$NOTIFY" ] || NOTIFY=restore
   [ -n "$MODEL" ] || MODEL=opus
   [ -n "$EFFORT" ] || EFFORT=medium
+  [ -n "$PERM" ] || PERM=auto
   NOTIFY=$(printf '%s' "$NOTIFY" | tr -d ' ')
 }
 
@@ -2060,7 +2070,16 @@ cmd_config() {
   [ -n "$BASE" ] || BASE=$HOME
   INTERVAL=$(conf_get interval) ON_CLOSE=$(conf_get on_close) BOOT=$(conf_get restore_at_boot)
   TRUST=$(conf_get trust) WAIT=$(conf_get link_wait) NOTIFY=$(conf_get notify)
-  MODEL=$(conf_get model) EFFORT=$(conf_get effort)
+  MODEL=$(conf_get model) EFFORT=$(conf_get effort) PERM=$(conf_get permission_mode)
+  # Settings of v1.0/v1.1 kept the permission mode in the Claude flags.
+  if ! conf_has permission_mode; then
+    case " $ARGS " in
+      *" --permission-mode "*)
+        PERM=$(printf '%s\n' " $ARGS " | sed 's/.* --permission-mode \([^ ]*\) .*/\1/')
+        ARGS=$(printf '%s\n' " $ARGS " | sed 's/ --permission-mode [^ ]* / /; s/^ *//; s/ *$//')
+        ;;
+    esac
+  fi
   adv_defaults
 
   if [ $# -eq 0 ]; then
@@ -2074,7 +2093,7 @@ cmd_config() {
     check_setting users "$USERS"
     BASE=$(ask 'Base folder' "$BASE")
     [ -n "$BASE" ] || BASE=$HOME
-    ARGS=$(ask 'Claude flags for new sessions' "$ARGS")
+    ARGS=$(ask 'More Claude flags for new sessions (empty: none)' "$ARGS")
     printf 'Advanced settings? [y/N] ' >&2
     IFS= read -r _adv || _adv=
     case $_adv in
@@ -2091,6 +2110,8 @@ cmd_config() {
         check_setting link_wait "${WAIT:-30s}"
         NOTIFY=$(ask 'Tell the chat about: restore, close, exit (comma separated, or none)' "$NOTIFY")
         check_setting notify "${NOTIFY:-restore}"
+        PERM=$(ask 'Permission mode: auto, acceptEdits, manual, plan, dontAsk, bypassPermissions, or default' "$PERM")
+        check_setting permission_mode "${PERM:-auto}"
         MODEL=$(ask "Claude model for new sessions (opus, sonnet, fable, a full name, or default)" "$MODEL")
         check_setting model "${MODEL:-opus}"
         EFFORT=$(ask 'Effort level (low, medium, high, xhigh, max, or default)' "$EFFORT")
@@ -2112,7 +2133,7 @@ cmd_config() {
         esac
         shift 2
         ;;
-      --interval|--on-close|--restore-at-boot|--trust|--link-wait|--notify|--model|--effort)
+      --interval|--on-close|--restore-at-boot|--trust|--link-wait|--notify|--model|--effort|--permission-mode)
         [ $# -ge 2 ] || die "$1 needs a value"
         case $1 in
           --interval) INTERVAL=$2 ;;
@@ -2123,6 +2144,7 @@ cmd_config() {
           --notify) NOTIFY=$2 ;;
           --model) MODEL=$2 ;;
           --effort) EFFORT=$2 ;;
+          --permission-mode) PERM=$2 ;;
         esac
         shift 2
         ;;
@@ -2138,6 +2160,7 @@ cmd_config() {
   check_setting notify "$NOTIFY"
   check_setting model "$MODEL"
   check_setting effort "$EFFORT"
+  check_setting permission_mode "$PERM"
   if [ "$TOKEN" = - ]; then
     IFS= read -r TOKEN || [ -n "$TOKEN" ] || die "-k -: no token on stdin"
   fi
@@ -2168,7 +2191,7 @@ cmd_config() {
         "$TOKEN" "$CHAT" "$USERS" "$BASE" "$ARGS"
       printf '# Advanced\ninterval=%s\non_close=%s\nrestore_at_boot=%s\ntrust=%s\nlink_wait=%s\nnotify=%s\n' \
         "$INTERVAL" "$ON_CLOSE" "$BOOT" "$TRUST" "$WAIT" "$NOTIFY"
-      printf 'model=%s\neffort=%s\n' "$MODEL" "$EFFORT"
+      printf 'permission_mode=%s\nmodel=%s\neffort=%s\n' "$PERM" "$MODEL" "$EFFORT"
     } >"$_conf.new" && chmod 600 "$_conf.new"
   ) || die "Could not write $_conf"
 
