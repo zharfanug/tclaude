@@ -1,10 +1,10 @@
 #!/bin/sh
-# tclaude v1.0.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.1.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 TOOL_NAME=tclaude
 TOOL_REPO=zharfanug/tclaude
-TOOL_VERSION=1.0.0
+TOOL_VERSION=1.1.0
 
 # Logging and colors.
 
@@ -417,7 +417,7 @@ zn_require_python() {
 # -I: ignore PYTHON* variables, user site-packages and the current folder.
 zn_py_exec() {
   exec python3 -I -u - "$@" <<'ZN_PY_EOF'
-# tclaude v1.0.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.1.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import calendar
@@ -907,7 +907,7 @@ def zn_get(url, timeout=15, max_bytes=256 << 20, headers=None):
 #
 # Run by the shell part of tclaude (never by hand): python3 - CMD ARGS
 #   add NAME [PATH] [-- CLAUDE_ARGS...]
-#   rm NAME | ls | status [NAME] | restore [NAME...]
+#   rm NAME | ls | status [NAME] | restore [NAME...] | save
 #   run       the service: restore sessions, keep their records fresh, bot
 #   check     getMe with the configured token: prints @username
 #             (exit 2: token rejected, 1: no answer)
@@ -915,16 +915,22 @@ def zn_get(url, timeout=15, max_bytes=256 << 20, headers=None):
 #   TCLAUDE_HOME        data folder (conf/tclaude.conf, state/), ~/.local/tclaude
 #   TCLAUDE_API_URL     Telegram API base (tests), https://api.telegram.org
 #   TCLAUDE_CLAUDE_DIR  Claude's folder (sessions/, projects/), ~/.claude
-#   TCLAUDE_WAIT        seconds to wait for the Remote Control link (30)
+#   TCLAUDE_WAIT        overrides link_wait (tests)
 
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$')
 URL_RE = re.compile(r'https://claude\.ai/code[^\s"\'<>)\]]*')
 TRUST_RE = re.compile(r'trust (the files in )?this folder|one you trust', re.I)
 TAG = '@tclaude'
-CONF_KEYS = ('token', 'chat', 'users', 'base', 'claude_args')
+CONF_KEYS = ('token', 'chat', 'users', 'base', 'claude_args',
+             'interval', 'on_close', 'restore_at_boot', 'trust', 'link_wait', 'notify', 'model', 'effort')
 DEFAULT_ARGS = '--permission-mode auto'
+# Advanced settings and their defaults.
+ADVANCED = (('interval', '2m'), ('on_close', 'forget'), ('restore_at_boot', 'yes'),
+            ('trust', 'yes'), ('link_wait', '30s'), ('notify', 'restore'),
+            ('model', 'opus'), ('effort', 'medium'))
+NOTIFY_EVENTS = ('restore', 'close', 'exit')
+CONF = {}             # the settings read by read_conf
 POLL = 10             # getUpdates long-poll seconds (also how fast a stop is seen)
-REFRESH = 60          # seconds between record refreshes in the service
 MAX_AGE = 600         # bot commands older than this (seconds) are ignored
 HOME = os.path.expanduser('~')
 
@@ -960,9 +966,31 @@ def read_conf():
     except OSError as exc:
         raise ZnFatal('Cannot read %s: %s' % (path, exc))
     conf.setdefault('claude_args', DEFAULT_ARGS)
+    for key, default in ADVANCED:
+        conf[key] = (conf.get(key) or default).strip()
+    try:
+        conf['interval_s'] = zn_interval(conf['interval'])
+        conf['link_wait_s'] = zn_interval(os.environ.get('TCLAUDE_WAIT') or conf['link_wait'])
+    except ValueError:
+        raise ZnFatal('Invalid interval or link_wait in the settings (e.g. 30s, 2m)')
+    if conf['interval_s'] < 10:
+        raise ZnFatal('interval must be at least 10s')
+    for key, ok in (('on_close', ('forget', 'keep')), ('restore_at_boot', ('yes', 'no')),
+                    ('trust', ('yes', 'no'))):
+        if conf[key] not in ok:
+            raise ZnFatal('Invalid %s: %s (%s)' % (key, conf[key], ' or '.join(ok)))
+    events = [e.strip() for e in conf['notify'].split(',') if e.strip()]
+    if events == ['none']:
+        events = []
+    for e in events:
+        if e not in NOTIFY_EVENTS:
+            raise ZnFatal('Invalid notify event: %s (%s, or none)' % (e, ', '.join(NOTIFY_EVENTS)))
+    conf['notify_set'] = set(events)
     conf['base'] = os.path.realpath(os.path.expanduser(conf.get('base') or HOME))
     conf['user_ids'] = set(u.strip() for u in conf.get('users', '').split(',') if u.strip())
     ZN_SECRETS.append(conf.get('token', ''))
+    CONF.clear()
+    CONF.update(conf)
     return conf
 
 def short(path):
@@ -997,6 +1025,48 @@ class Store:
                 self.save()
         finally:
             os.close(self.fd)
+
+def boot_id():
+    try:
+        with open('/proc/sys/kernel/random/boot_id') as fh:
+            return fh.read().strip()
+    except OSError:
+        return ''
+
+def boot_time():
+    try:
+        with open('/proc/stat') as fh:
+            for line in fh:
+                if line.startswith('btime '):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+def closed_by_user(rec):
+    """A record whose tmux session is gone: True if it was last seen in
+    this boot (so it was closed on purpose, not lost to a reboot)."""
+    if time.time() - (rec.get('starting') or 0) < 120:
+        return False        # add/restore in progress
+    if rec.get('boot'):
+        return rec['boot'] == boot_id()
+    return (rec.get('created') or 0) >= boot_time()   # records of v1.0.0
+
+def on_closed(name, rec):
+    """tmux session closed on purpose: forget the record, or (on_close=keep)
+    mark it closed until rm or restore NAME."""
+    if CONF.get('on_close') == 'keep':
+        if not rec.get('closed'):
+            update_record(name, closed=True, claude=False)
+            rec['closed'] = True
+            log('%s: its tmux session was closed, kept as closed (tclaude rm %s to forget it)' % (name, name))
+        return
+    forget(name)
+
+def forget(name):
+    with Store() as s:
+        s.data.pop(name, None)
+    log('%s: its tmux session was closed, forgotten' % name)
 
 def records():
     with Store() as s:
@@ -1176,7 +1246,7 @@ def launch(name, rec, resume):
     Remote Control link. Returns (url or None, note)."""
     argv = [claude_bin(), '-n', name, '--remote-control', name] + list(rec.get('args') or []) + resume
     tmux_ok('send-keys', '-t', '=%s:' % name, ' '.join(shlex.quote(a) for a in argv), 'Enter')
-    wait = int(os.environ.get('TCLAUDE_WAIT') or 30)
+    wait = CONF.get('link_wait_s', 30)
     url, note, trusted, meta = None, '', False, {}
     end = time.monotonic() + wait
     while time.monotonic() < end:
@@ -1188,13 +1258,15 @@ def launch(name, rec, resume):
         _, meta = find_claude(name)
         if url and meta.get('sessionId'):
             break
-        if not trusted and not url and TRUST_RE.search(text):
+        if not trusted and not url and TRUST_RE.search(text) and CONF.get('trust') == 'no':
+            note = 'Claude asks whether to trust this folder: answer it in tmux attach -t %s' % name
+        elif not trusted and not url and TRUST_RE.search(text):
             # The folder was chosen on purpose: answer Claude's trust question.
             trusted = answer_trust(name)
             note = 'accepted the folder trust question' if trusted else ''
     if not url and meta.get('bridgeSessionId'):
         url = 'https://claude.ai/code/' + meta['bridgeSessionId']
-    fields = {'url': url or rec.get('url') or ''}
+    fields = {'url': url or rec.get('url') or '', 'boot': boot_id(), 'claude': True, 'starting': 0}
     if meta.get('sessionId'):
         fields['sid'] = meta['sessionId']
     update_record(name, **fields)
@@ -1232,17 +1304,30 @@ def started_msg(name, path, url, note, verb):
     return (msg + '\nNo Remote Control link seen yet; check with: tmux attach -t %s\n%s'
             % (name, screen_tail(name)))
 
+def session_args(conf, extra):
+    """Claude flags of a new session: claude_args, then --model/--effort
+    (unless 'default', or already given), then the extra flags."""
+    base = shlex.split(conf.get('claude_args') or '')
+    extra = list(extra or [])
+    given = [a.split('=', 1)[0] for a in base + extra]
+    out = list(base)
+    for key, flag in (('model', '--model'), ('effort', '--effort')):
+        if conf[key] != 'default' and flag not in given:
+            out += [flag, conf[key]]
+    return out + extra
+
 def cmd_add(conf, name, path, extra, from_bot=False):
     check_name(name)
     full = resolve_path(conf, path, from_bot)
-    args = shlex.split(conf.get('claude_args') or '') + list(extra or [])
+    args = session_args(conf, extra)
     claude_bin()
     with Store() as s:
         if name in s.data:
             raise Fail('Session %s already exists (see: tclaude ls)' % name)
         if tmux_exists(name):
             raise Fail('A tmux session named %s already exists (not started by tclaude)' % name)
-        s.data[name] = {'path': full, 'args': args, 'created': int(time.time()), 'sid': '', 'url': ''}
+        s.data[name] = {'path': full, 'args': args, 'created': int(time.time()), 'sid': '', 'url': '',
+                        'boot': boot_id(), 'claude': True, 'starting': int(time.time())}
     try:
         tmux_ok('new-session', '-d', '-s', name, '-c', full, '-x', '200', '-y', '50')
         tmux_ok('set-option', '-t', '=%s:' % name, TAG, '1')
@@ -1297,15 +1382,27 @@ def cmd_rm(conf, name):
     return msg
 
 def session_state(name, rec):
-    """(state text, claude pid, meta); refreshes sid/url of the record."""
+    """(state text, claude pid, meta); refreshes the record: boot, whether
+    Claude runs, sid, url. A session closed in this boot is forgotten
+    (state 'closed')."""
     if not tmux_exists(name):
+        if rec.get('closed') or closed_by_user(rec):
+            on_closed(name, rec)
+            return 'closed', None, {}
         return 'stopped', None, {}
     if not tmux_ours(name):
         return 'name taken', None, {}
     pid, meta = find_claude(name)
-    if not pid:
-        return 'no claude', None, {}
     fields = {}
+    if rec.get('boot') != boot_id():
+        fields['boot'] = boot_id()
+    if rec.get('claude', True) != bool(pid) and not rec.get('starting'):
+        fields['claude'] = bool(pid)
+    if not pid:
+        if fields:
+            update_record(name, **fields)
+            rec.update(fields)
+        return 'no claude', None, {}
     if meta.get('sessionId') and meta['sessionId'] != rec.get('sid'):
         fields['sid'] = meta['sessionId']
     hits = URL_RE.findall(screen(name))
@@ -1333,7 +1430,11 @@ def cmd_ls(conf, for_bot=False):
     for name in sorted(recs):
         rec = recs[name]
         st, _, _ = session_state(name, rec)
+        if st == 'closed' and not rec.get('closed'):
+            continue        # forgotten
         rows.append((name, short(rec['path']), st, when(rec.get('created')), rec.get('url') or '-'))
+    if not rows:
+        return cmd_ls(conf, for_bot)
     if for_bot:
         out = []
         for name, path, st, created, url in rows:
@@ -1347,6 +1448,8 @@ def cmd_status_one(conf, name):
     if rec is None:
         raise Fail('No tclaude session named %s (see: tclaude ls)' % name)
     st, pid, meta = session_state(name, rec)
+    if st == 'closed' and not rec.get('closed'):
+        raise Fail('%s was closed (its tmux session ended), so tclaude forgot it' % name)
     lines = [('Session', name), ('Folder', short(rec['path'])), ('State', st),
              ('Created', when(rec.get('created')))]
     if tmux_exists(name) and tmux_ours(name):
@@ -1380,8 +1483,21 @@ def cmd_status_all(conf):
         bot = 'not configured (tclaude config)'
     users = ', '.join(sorted(conf['user_ids'])) or 'anyone in the chat'
     rows = [('Bot', bot), ('Chat', conf.get('chat') or '-'), ('Users', users),
-            ('Base folder', short(conf['base'])), ('Claude flags', conf.get('claude_args') or '-')]
+            ('Base folder', short(conf['base'])), ('Claude flags', conf.get('claude_args') or '-'),
+            ('Save every', conf['interval']), ('On close', conf['on_close']),
+            ('Boot restore', conf['restore_at_boot']), ('Trust folder', conf['trust']),
+            ('Link wait', conf['link_wait']), ('Model', conf['model']), ('Effort', conf['effort']), ('Notify', ', '.join(sorted(conf['notify_set'])) or 'none')]
     return '\n'.join('%-13s %s' % (k + ':', v) for k, v in rows) + '\n\n' + cmd_ls(conf)
+
+def cmd_save(conf):
+    recs = records()
+    if not recs:
+        return 'No sessions to save'
+    out = []
+    for name in sorted(recs):
+        st, _, _ = session_state(name, recs[name])
+        out.append('%s: %s' % (name, 'closed, forgotten' if st == 'closed' and not recs[name].get('closed') else st))
+    return 'Saved:\n' + '\n'.join(out)
 
 def resume_args(rec):
     if transcript(rec.get('sid')):
@@ -1391,6 +1507,10 @@ def resume_args(rec):
     return []
 
 def cmd_restore(conf, names, auto=False):
+    """Bring back sessions lost to a reboot, as they were: tmux + Claude, or
+    the tmux shell alone if Claude wasn't running. Sessions closed in this
+    boot are forgotten instead. A NAME given whose tmux session is open but
+    has no Claude gets Claude started again."""
     recs = records()
     for n in names:
         check_name(n)
@@ -1404,31 +1524,46 @@ def cmd_restore(conf, names, auto=False):
                 out.append('%s: skipped, a tmux session of that name was not started by tclaude' % name)
                 continue
             if find_claude(name)[0]:
-                if not auto and names:
+                if names:
                     out.append('%s: already running' % name)
                 continue
-            if auto:
-                continue
+            if not names:
+                continue        # an open shell without Claude is a state to keep
             what = 'Restarted Claude in'
         else:
+            if rec.get('closed') and not names:
+                continue        # kept as closed: only restore NAME brings it back
+            if not rec.get('closed') and closed_by_user(rec):
+                on_closed(name, rec)
+                if names and not rec.get('closed'):
+                    out.append('%s: its tmux session was closed, so tclaude forgot it' % name)
+                    continue
+                if not names:
+                    continue
             if not os.path.isdir(rec['path']):
                 out.append('%s: skipped, folder %s is gone' % (name, short(rec['path'])))
                 continue
             try:
+                update_record(name, starting=int(time.time()), closed=False)
                 tmux_ok('new-session', '-d', '-s', name, '-c', rec['path'], '-x', '200', '-y', '50')
                 tmux_ok('set-option', '-t', '=%s:' % name, TAG, '1')
             except Fail as exc:
                 out.append('%s: %s' % (name, exc))
                 continue
+            if not rec.get('claude', True) and not names:
+                update_record(name, boot=boot_id(), claude=False, starting=0)
+                out.append('Restored %s in %s (tmux only: Claude was not running)' % (name, short(rec['path'])))
+                continue
             what = 'Restored'
         try:
             url, note = launch(name, rec, resume_args(rec))
         except Fail as exc:
+            update_record(name, starting=0)
             out.append('%s: %s' % (name, exc))
             continue
         out.append(started_msg(name, rec['path'], url, note, what))
     if not out and not auto:
-        return 'Nothing to restore: every session is running'
+        return 'Nothing to restore'
     return '\n'.join(out)
 
 # ------------------------------------------------------------------ Telegram
@@ -1460,6 +1595,7 @@ BOT_HELP = """tclaude: Claude Code sessions in tmux, with Remote Control
 /ls: list sessions
 /status NAME: details of one session, with its last messages
 /restore [NAME]: bring back stopped sessions
+/save: save the state of every session now
 /help: this list"""
 
 def bot_command(conf, text):
@@ -1487,6 +1623,8 @@ def bot_command(conf, text):
         return cmd_status_one(conf, args[0])
     if cmd == 'restore':
         return cmd_restore(conf, args)
+    if cmd == 'save':
+        return cmd_save(conf)
     if cmd in ('help', 'start'):
         return BOT_HELP
     return 'Unknown command /%s, see /help' % cmd
@@ -1554,6 +1692,28 @@ class Bot:
             reply = 'Error: %s' % clip(str(exc), 300)
         send(self.conf, reply, msg.get('message_id'))
 
+def notify(conf, event, text):
+    if event in conf['notify_set'] and conf.get('token') and conf.get('chat'):
+        send(conf, text)
+
+def refresh_all(conf, prev):
+    """Refresh every record; prev maps name -> last state seen, for the
+    close/exit notifications."""
+    for name, rec in records().items():
+        try:
+            st, _, _ = session_state(name, rec)
+        except Fail as exc:
+            log_warn('%s: %s' % (name, exc))
+            continue
+        was = prev.get(name, '')
+        if st == 'closed' and was != 'closed':
+            kept = ', kept as closed' if rec.get('closed') else ', forgotten'
+            notify(conf, 'close', 'tclaude: %s was closed%s' % (name, kept))
+        elif st == 'no claude' and was.startswith('running'):
+            notify(conf, 'exit', 'tclaude: Claude exited in %s (tmux still open; /restore %s to start it)'
+                   % (name, name))
+        prev[name] = st
+
 def cmd_run(conf):
     lock = zn_lock(state_path('run.lock'))
     if lock is None:
@@ -1561,32 +1721,33 @@ def cmd_run(conf):
     stop = ZnStop()
     log('tclaude v%s started' % os.environ.get('TCLAUDE_VERSION', '?'))
     restored = ''
-    try:
-        restored = cmd_restore(conf, [], auto=True)
-    except Fail as exc:
-        log_error('Restore: %s' % exc)
-    if restored:
-        log(restored)
+    if conf['restore_at_boot'] == 'yes':
+        try:
+            restored = cmd_restore(conf, [], auto=True)
+        except Fail as exc:
+            log_error('Restore: %s' % exc)
+        if restored:
+            log(restored)
+    else:
+        log('restore_at_boot=no: not restoring sessions (tclaude restore)')
     bot = None
     if conf.get('token') and conf.get('chat'):
         bot = Bot(conf, stop)
         if restored:
-            send(conf, 'tclaude restored sessions:\n' + restored)
+            notify(conf, 'restore', 'tclaude restored sessions:\n' + restored)
     else:
         log('No bot token or chat configured: only restoring and tracking sessions (tclaude config)')
+    prev = {}
+    refresh_all(conf, prev)
     last = time.monotonic()
     while not stop.requested:
         if bot:
             bot.poll_once()
         else:
             stop.sleep(POLL)
-        if time.monotonic() - last >= REFRESH:
+        if time.monotonic() - last >= conf['interval_s']:
             last = time.monotonic()
-            for name, rec in records().items():
-                try:
-                    session_state(name, rec)
-                except Fail as exc:
-                    log_warn('%s: %s' % (name, exc))
+            refresh_all(conf, prev)
     log('Stopped')
 
 def main(argv):
@@ -1626,6 +1787,10 @@ def main(argv):
             print(cmd_status_one(conf, args[0]) if args else cmd_status_all(conf))
         elif cmd == 'restore':
             print(cmd_restore(conf, args))
+        elif cmd == 'save':
+            if args:
+                raise Fail('save takes no arguments')
+            print(cmd_save(conf))
         else:
             raise ZnFatal('Unknown command: %s' % cmd)
     except Fail as exc:
@@ -1661,7 +1826,8 @@ Usage: $TOOL_NAME add NAME [PATH] [-- CLAUDE_FLAGS...]
        $TOOL_NAME ls
        $TOOL_NAME status [NAME]
        $TOOL_NAME restore [NAME...]
-       $TOOL_NAME config [-k TOKEN] [-c CHAT] [-u IDS] [-b DIR] [-a FLAGS]
+       $TOOL_NAME save
+       $TOOL_NAME config [-k TOKEN] [-c CHAT] [-u IDS] [-b DIR] [-a FLAGS] [advanced]
        $TOOL_NAME start | stop
 
 Run Claude Code in named tmux sessions with Remote Control on, so you can
@@ -1679,9 +1845,12 @@ Sessions:
   status            Service, bot settings and sessions
   status NAME       Details of a session: folder, state, conversation,
                     Remote Control link, last prompt and reply
-  restore [NAME]    Bring back sessions whose tmux session is gone, resuming
-                    their conversation; also restarts Claude in a session
-                    where it has exited
+  restore [NAME]    Bring back sessions lost to a reboot as they were:
+                    tmux + Claude (resuming the conversation), or the tmux
+                    shell alone if Claude wasn't running. With NAME, also
+                    starts Claude again in an open session without it
+  save              Save the state of every session now (the service
+                    does it every 2 minutes), e.g. before a reboot
 
 Service (systemd user service $SERVICE):
   start             Enable and (re)start it: restores sessions at boot,
@@ -1699,7 +1868,27 @@ Settings:
                     only folders inside it can be opened
   -a FLAGS          Claude flags for new sessions (default: $DEFAULT_ARGS)
 
-tclaude only touches tmux sessions it started. Data is kept in
+Advanced settings (config asks for them if you answer y):
+  --interval TIME   Save the state of sessions every TIME (default 2m, min 10s)
+  --on-close forget|keep
+                    A session whose tmux session you close yourself is
+                    forgotten (default), or kept as closed until rm; a
+                    closed session is only brought back by restore NAME
+  --restore-at-boot yes|no
+                    Restore sessions when the service starts (default yes)
+  --trust yes|no    Answer Claude's folder trust question (default yes)
+  --link-wait TIME  How long add waits for the link (default 30s)
+  --notify EVENTS   Tell the chat about: restore (default), close (a
+                    session was closed), exit (Claude exited, tmux still
+                    open); comma separated, or none
+  --model MODEL     Claude model for new sessions (default opus; 'default'
+                    leaves it to Claude's own setting)
+  --effort LEVEL    Effort level: low, medium (default), high, xhigh, max,
+                    or default
+
+A session whose tmux session you close yourself is forgotten (or kept as
+closed, see --on-close); only sessions lost to a reboot are restored. tclaude only touches tmux
+sessions it started. Data is kept in
 ~/.local/$TOOL_NAME of the user running it; run it as yourself, not root.
 Needs tmux, claude and python3 (3.7+).
 
@@ -1786,7 +1975,54 @@ check_setting() {
     token) [ -z "$2" ] || valid_token "$2" || die "Invalid bot token (expected digits:letters, as given by @BotFather)" ;;
     chat) [ -z "$2" ] || valid_chat "$2" || die "Invalid chat: $2 (a number like -1001234567890, or @channelname)" ;;
     users) valid_users "$2" || die "Invalid user ids: $2 (numbers, comma separated)" ;;
+    interval)
+      _s=$(seconds "$2") || die "Invalid interval: $2 (e.g. 30s, 2m)"
+      [ "$_s" -ge 10 ] || die "The interval must be at least 10s"
+      ;;
+    link_wait) seconds "$2" >/dev/null || die "Invalid link wait: $2 (e.g. 30s, 1m)" ;;
+    model)
+      # Brackets (as in name[1m]) are allowed; removed first because shells
+      # disagree on ] inside a bracket expression.
+      _m=$(printf '%s' "$2" | tr -d '[]')
+      case $_m in ''|*[!A-Za-z0-9._:@-]*) die "Invalid model: $2 (an alias like opus, a full model name, or default)" ;; esac
+      ;;
+    effort) case $2 in low|medium|high|xhigh|max|default) ;; *) die "effort: low, medium, high, xhigh, max or default, not '$2'" ;; esac ;;
+    on_close) case $2 in forget|keep) ;; *) die "on close: forget or keep, not '$2'" ;; esac ;;
+    restore_at_boot|trust) case $2 in yes|no) ;; *) die "$1: yes or no, not '$2'" ;; esac ;;
+    notify)
+      [ "$2" = none ] && return 0
+      _old_ifs=$IFS
+      IFS=,
+      for _e in $2; do
+        case $_e in restore|close|exit) ;; *) IFS=$_old_ifs; die "notify: restore, close, exit (comma separated) or none, not '$_e'" ;; esac
+      done
+      IFS=$_old_ifs
+      ;;
   esac
+}
+
+# seconds INTERVAL: 30, 30s, 2m, 1h -> seconds; fails if invalid.
+seconds() {
+  _n=${1%[smh]}
+  case $_n in ''|*[!0-9]*) return 1 ;; esac
+  case $1 in
+    *m) echo $((_n * 60)) ;;
+    *h) echo $((_n * 3600)) ;;
+    *) echo "$_n" ;;
+  esac
+}
+
+# adv_defaults: empty advanced settings get their defaults.
+adv_defaults() {
+  [ -n "$INTERVAL" ] || INTERVAL=2m
+  [ -n "$ON_CLOSE" ] || ON_CLOSE=forget
+  [ -n "$BOOT" ] || BOOT=yes
+  [ -n "$TRUST" ] || TRUST=yes
+  [ -n "$WAIT" ] || WAIT=30s
+  [ -n "$NOTIFY" ] || NOTIFY=restore
+  [ -n "$MODEL" ] || MODEL=opus
+  [ -n "$EFFORT" ] || EFFORT=medium
+  NOTIFY=$(printf '%s' "$NOTIFY" | tr -d ' ')
 }
 
 # ask PROMPT CURRENT [secret]: prints the answer (CURRENT on Enter, empty on '-').
@@ -1822,6 +2058,10 @@ cmd_config() {
   BASE=$(conf_get base) ARGS=$(conf_get claude_args)
   conf_has claude_args || ARGS=$DEFAULT_ARGS
   [ -n "$BASE" ] || BASE=$HOME
+  INTERVAL=$(conf_get interval) ON_CLOSE=$(conf_get on_close) BOOT=$(conf_get restore_at_boot)
+  TRUST=$(conf_get trust) WAIT=$(conf_get link_wait) NOTIFY=$(conf_get notify)
+  MODEL=$(conf_get model) EFFORT=$(conf_get effort)
+  adv_defaults
 
   if [ $# -eq 0 ]; then
     [ -t 0 ] || die "No settings given and no terminal to ask on (see $TOOL_NAME -h)"
@@ -1835,6 +2075,29 @@ cmd_config() {
     BASE=$(ask 'Base folder' "$BASE")
     [ -n "$BASE" ] || BASE=$HOME
     ARGS=$(ask 'Claude flags for new sessions' "$ARGS")
+    printf 'Advanced settings? [y/N] ' >&2
+    IFS= read -r _adv || _adv=
+    case $_adv in
+      y|Y|yes|YES)
+        INTERVAL=$(ask 'Save the state of sessions every (e.g. 30s, 2m)' "$INTERVAL")
+        check_setting interval "${INTERVAL:-2m}"
+        ON_CLOSE=$(ask 'A session you close yourself: forget, or keep (as closed, until rm)' "$ON_CLOSE")
+        check_setting on_close "${ON_CLOSE:-forget}"
+        BOOT=$(ask 'Restore sessions at boot (yes/no)' "$BOOT")
+        check_setting restore_at_boot "${BOOT:-yes}"
+        TRUST=$(ask "Answer Claude's folder trust question with yes (yes/no)" "$TRUST")
+        check_setting trust "${TRUST:-yes}"
+        WAIT=$(ask 'Wait for the Remote Control link up to (e.g. 30s)' "$WAIT")
+        check_setting link_wait "${WAIT:-30s}"
+        NOTIFY=$(ask 'Tell the chat about: restore, close, exit (comma separated, or none)' "$NOTIFY")
+        check_setting notify "${NOTIFY:-restore}"
+        MODEL=$(ask "Claude model for new sessions (opus, sonnet, fable, a full name, or default)" "$MODEL")
+        check_setting model "${MODEL:-opus}"
+        EFFORT=$(ask 'Effort level (low, medium, high, xhigh, max, or default)' "$EFFORT")
+        check_setting effort "${EFFORT:-medium}"
+        adv_defaults
+        ;;
+    esac
   fi
   while [ $# -gt 0 ]; do
     case $1 in
@@ -1849,9 +2112,32 @@ cmd_config() {
         esac
         shift 2
         ;;
+      --interval|--on-close|--restore-at-boot|--trust|--link-wait|--notify|--model|--effort)
+        [ $# -ge 2 ] || die "$1 needs a value"
+        case $1 in
+          --interval) INTERVAL=$2 ;;
+          --on-close) ON_CLOSE=$2 ;;
+          --restore-at-boot) BOOT=$2 ;;
+          --trust) TRUST=$2 ;;
+          --link-wait) WAIT=$2 ;;
+          --notify) NOTIFY=$2 ;;
+          --model) MODEL=$2 ;;
+          --effort) EFFORT=$2 ;;
+        esac
+        shift 2
+        ;;
       *) die "Unknown option: $1 (see $TOOL_NAME -h)" ;;
     esac
   done
+  adv_defaults
+  check_setting interval "$INTERVAL"
+  check_setting on_close "$ON_CLOSE"
+  check_setting restore_at_boot "$BOOT"
+  check_setting trust "$TRUST"
+  check_setting link_wait "$WAIT"
+  check_setting notify "$NOTIFY"
+  check_setting model "$MODEL"
+  check_setting effort "$EFFORT"
   if [ "$TOKEN" = - ]; then
     IFS= read -r TOKEN || [ -n "$TOKEN" ] || die "-k -: no token on stdin"
   fi
@@ -1880,6 +2166,9 @@ cmd_config() {
       printf '# tclaude settings. Change them with: %s config\n' "$TOOL_NAME"
       printf 'token=%s\nchat=%s\nusers=%s\nbase=%s\nclaude_args=%s\n' \
         "$TOKEN" "$CHAT" "$USERS" "$BASE" "$ARGS"
+      printf '# Advanced\ninterval=%s\non_close=%s\nrestore_at_boot=%s\ntrust=%s\nlink_wait=%s\nnotify=%s\n' \
+        "$INTERVAL" "$ON_CLOSE" "$BOOT" "$TRUST" "$WAIT" "$NOTIFY"
+      printf 'model=%s\neffort=%s\n' "$MODEL" "$EFFORT"
     } >"$_conf.new" && chmod 600 "$_conf.new"
   ) || die "Could not write $_conf"
 
@@ -2040,7 +2329,7 @@ tool_post_update() {
 main() {
   zn_common_opt "$@"
   case $1 in
-    ''|add|rm|ls|status|restore|config|start|stop|-x) ;;
+    ''|add|rm|ls|status|restore|save|config|start|stop|-x) ;;
     *) die "Unknown command: $1 (see $TOOL_NAME -h)" ;;
   esac
   if [ -z "$1" ]; then
@@ -2058,6 +2347,7 @@ main() {
     rm) py rm "$@" ;;
     ls) py ls "$@" ;;
     restore) py restore "$@" ;;
+    save) py save "$@" ;;
     status) cmd_status "$@" ;;
     config) cmd_config "$@" ;;
     start) cmd_start "$@" ;;

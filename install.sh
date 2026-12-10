@@ -1,10 +1,10 @@
 #!/bin/sh
-# tclaude v1.0.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.1.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 TOOL_NAME=tclaude
 TOOL_REPO=zharfanug/tclaude
-TOOL_VERSION=1.0.0
+TOOL_VERSION=1.1.0
 
 # Logging and colors.
 

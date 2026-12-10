@@ -54,18 +54,20 @@ tclaude rm NAME
 tclaude ls
 tclaude status [NAME]
 tclaude restore [NAME...]
-tclaude config [-k TOKEN] [-c CHAT] [-u IDS] [-b DIR] [-a FLAGS]
+tclaude save
+tclaude config [-k TOKEN] [-c CHAT] [-u IDS] [-b DIR] [-a FLAGS] [advanced settings]
 tclaude start | stop
 ```
 
 | Command | Description |
 |---|---|
-| `add NAME [PATH]` | Start tmux session `NAME` in `PATH` running `claude -n NAME --remote-control NAME`, and print the Remote Control link. A `PATH` that doesn't start with `/` is inside the base folder; no `PATH` means the base folder. Flags after `--` are passed to `claude`, on top of the configured ones |
+| `add NAME [PATH]` | Start tmux session `NAME` in `PATH` running `claude -n NAME --remote-control NAME`, and print the Remote Control link. A `PATH` that doesn't start with `/` is inside the base folder; no `PATH` means the base folder. Flags after `--` are passed to `claude`, on top of the configured ones (a `--model` or `--effort` given there wins) |
 | `rm NAME` | End Claude and the tmux session `NAME` |
 | `ls` | List sessions: folder, state, when created, Remote Control link |
 | `status` | The service, bot settings and sessions |
 | `status NAME` | Details of one session: folder, state, Claude process, conversation id, Remote Control link, permission mode, last prompt and last reply |
-| `restore [NAME...]` | Bring back sessions whose tmux session is gone, resuming their conversation. Also restarts Claude in a session where it has exited |
+| `restore [NAME...]` | Bring back sessions lost to a reboot, as they were: tmux with Claude (resuming its conversation), or the tmux shell alone if Claude wasn't running. With `NAME`, also starts Claude again in an open session where it has exited |
+| `save` | Save the state of every session now, e.g. right before a reboot. The service does it every 2 minutes |
 | `config` | Change settings (see below) |
 | `start` | Enable and (re)start the service `tclaude.service` |
 | `stop` | Stop and disable the service. Sessions keep running |
@@ -90,6 +92,19 @@ tclaude only ever touches tmux sessions it started itself (they are tagged), so 
 | `-b DIR` | Base folder, default your home folder |
 | `-a FLAGS` | Claude flags for new sessions, default `--permission-mode auto` |
 
+After these, `tclaude config` asks "Advanced settings? [y/N]". Each one can also be given as an option:
+
+| Option | Setting |
+|---|---|
+| `--interval TIME` | How often the service saves the state of sessions, e.g. `30s`, `2m` (default `2m`, at least `10s`) |
+| `--on-close forget\|keep` | A session whose tmux session you close yourself is forgotten, like `rm` (default), or kept in `ls` as `closed` until you `rm` it. A closed session is never restored on its own; `restore NAME` brings it back |
+| `--restore-at-boot yes\|no` | Restore sessions when the service starts (default `yes`) |
+| `--trust yes\|no` | Answer yes when Claude asks whether to trust a new folder (default `yes`). With `no`, answer it yourself in `tmux attach -t NAME` |
+| `--link-wait TIME` | How long `add` waits for the Remote Control link (default `30s`) |
+| `--model MODEL` | Claude model for new sessions: an alias such as `opus`, `sonnet` or `fable`, or a full model name (default `opus`). `default` leaves it to Claude's own setting |
+| `--effort LEVEL` | Effort level for new sessions: `low`, `medium` (default), `high`, `xhigh`, `max`, or `default` |
+| `--notify EVENTS` | What the bot tells the chat about, comma separated: `restore` (sessions restored at boot, the default), `close` (a session was closed), `exit` (Claude exited but its tmux session is still open), or `none` |
+
 Settings are saved in `~/.local/tclaude/conf/tclaude.conf` (mode 600). A running service is restarted with the new settings.
 
 ## Telegram bot
@@ -103,6 +118,7 @@ With a bot token and chat id set, the service answers these commands in that cha
 | `/ls` | List sessions |
 | `/status NAME` | Details of a session, with its last prompt and reply |
 | `/restore [NAME]` | Bring back stopped sessions |
+| `/save` | Save the state of every session now |
 | `/help` | The list of commands |
 
 For safety:
@@ -123,8 +139,9 @@ To set it up:
 ## How it works
 
 - `add` creates a tmux session, types the `claude` command into its shell and waits up to 30 seconds for the Remote Control link. If Claude asks whether to trust the folder, tclaude answers yes, since you chose the folder.
-- Each session's folder, flags and Claude conversation id are saved in `~/.local/tclaude/state/sessions.json`. The service refreshes the conversation id every minute (it changes with `/clear`, for example).
-- When the service starts, e.g. at boot, it brings back every saved session whose tmux session is gone, with `claude --resume <conversation id>`, and announces them in the chat.
+- Each session's folder, flags, Claude conversation id and whether Claude is running are saved in `~/.local/tclaude/state/sessions.json`. The service saves them every 2 minutes (`--interval`), and `tclaude save` does it at once. The conversation id changes with `/clear`, for example.
+- Closing a session yourself (exiting its tmux session) is the same as `rm`: tclaude forgets it (or keeps it as `closed`, see `--on-close`). Only sessions lost to a reboot are brought back. tclaude tells the two apart by the boot id it records each time it sees a session.
+- When the service starts, e.g. at boot, it brings back every session lost to the reboot, in the state it was in: with Claude, resumed with `claude --resume <conversation id>`, or just the tmux shell if Claude wasn't running. It announces them in the chat.
 - The service gets your shell's `PATH` when you run `tclaude start`, so it finds the same `claude`. Run `tclaude start` again if that changes.
 - Stopping or restarting the service, or updating tclaude, doesn't stop the sessions.
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.1.0 - 2026-12-10
+
+### Added
+- `save` (and `/save` in Telegram) saves the state of every session at once, e.g. before a reboot.
+- Advanced settings: `config` asks for them if you want, or take them as options: `--interval` (how often the service saves, default 2 minutes), `--on-close forget|keep`, `--restore-at-boot yes|no`, `--trust yes|no`, `--link-wait`, `--notify restore,close,exit`, `--model`, `--effort`.
+- New sessions run Opus at medium effort by default (`--model opus --effort medium`); `--model default` / `--effort default` leave it to Claude's own setting. A session keeps its model and effort when restored.
+- `status` shows the advanced settings.
+
+### Changed
+- A session you close yourself (by exiting its tmux session) is now forgotten, like `rm`, instead of staying in `ls` as stopped and coming back at the next service start. Only sessions lost to a reboot are restored. With `--on-close keep` it stays in `ls` as `closed` instead.
+- The service saves the state of sessions every 2 minutes instead of every minute (like the tool tclaude replaces; see `--interval`).
+- After a reboot, a session whose tmux shell was open without Claude comes back as just the tmux shell. `restore NAME` starts Claude in it.
+- `restore` without names no longer starts Claude in open sessions where it has exited; name the session to do that.
+
 ## v1.0.0 - 2026-12-09
 
 First release.
