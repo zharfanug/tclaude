@@ -49,7 +49,7 @@ tclaude add api my-api           # ~/repo/my-api if the base folder is ~/repo
 ## Usage
 
 ```
-tclaude add NAME [PATH] [-- CLAUDE_FLAGS...]
+tclaude add NAME [PATH] [-p PROFILE] [-- CLAUDE_FLAGS...]
 tclaude rm NAME
 tclaude ls
 tclaude status [NAME]
@@ -61,9 +61,9 @@ tclaude start | stop
 
 | Command | Description |
 |---|---|
-| `add NAME [PATH]` | Start tmux session `NAME` in `PATH` running `claude -n NAME --remote-control NAME`, and print the Remote Control link. A `PATH` that doesn't start with `/` is inside the base folder; no `PATH` means the base folder. Flags after `--` are passed to `claude`, on top of the configured ones (a `--permission-mode`, `--model` or `--effort` given there wins) |
+| `add NAME [PATH]` | Start tmux session `NAME` in `PATH` running `claude -n NAME --remote-control NAME`, and print the Remote Control link. A `PATH` that doesn't start with `/` is inside the base folder; no `PATH` means the base folder. Flags after `--` are passed to `claude`, on top of the configured ones (a `--permission-mode`, `--model` or `--effort` given there wins). `-p browser` gives the session a browser, see [Browser profile](#browser-profile) |
 | `rm NAME` | End Claude and the tmux session `NAME` |
-| `ls` | List sessions: folder, state, when created, Remote Control link |
+| `ls` | List sessions: folder, profile, state, when created, Remote Control link |
 | `status` | The service, bot settings and sessions |
 | `status NAME` | Details of one session: folder, state, Claude process, conversation id, Remote Control link, permission mode, last prompt and last reply |
 | `restore [NAME...]` | Bring back sessions lost to a reboot, as they were: tmux with Claude (resuming its conversation), or the tmux shell alone if Claude wasn't running. With `NAME`, also starts Claude again in an open session where it has exited |
@@ -114,7 +114,7 @@ With a bot token and chat id set, the service answers these commands in that cha
 
 | Command | Description |
 |---|---|
-| `/add NAME [PATH]` | Start a session; replies with the Remote Control link |
+| `/add NAME [PATH] [-p PROFILE]` | Start a session; replies with the Remote Control link. `-p browser`: with a browser |
 | `/rm NAME` | End a session |
 | `/ls` | List sessions |
 | `/status NAME` | Details of a session, with its last prompt and reply |
@@ -136,6 +136,24 @@ To set it up:
    curl -s "https://api.telegram.org/bot<TOKEN>/getUpdates"
    ```
    Look for `"chat":{"id": ...}` in the response. Use a bot of its own for tclaude: two programs polling the same bot token get in each other's way.
+
+## Browser profile
+
+`tclaude add NAME [PATH] -p browser` (or `/add NAME [PATH] -p browser` in Telegram) starts a session that can use a web browser:
+
+- One Chromium is shared by all browser sessions, with its own profile in `~/.local/tclaude/browser/profile`. Sites you log in to there are logged in for every browser session.
+- Each session gets its own window. Its first tab is titled `tclaude: NAME`.
+- Claude drives the browser through the [Chrome DevTools MCP server](https://github.com/ChromeDevTools/chrome-devtools-mcp) (`chrome-devtools-mcp`, run with `npx`), attached to the browser's DevTools port on `127.0.0.1:9333`. Each session is told to use only its own window. The sessions still share one browser and could reach each other's tabs, so don't use a browser session for anything another session mustn't see.
+- `rm` closes the session's window; removing the last browser session closes the browser. `restore` (and the service, after a reboot) brings the browser back with the session.
+- The browser opens on your desktop, so it needs a desktop session (`DISPLAY`). It's not available over a plain SSH login.
+
+Needs Chromium (or Google Chrome) and Node.js:
+
+```sh
+sudo apt-get install chromium nodejs npm
+```
+
+The DevTools port has no password: any program running on this machine can control that browser, including the sites logged in there. Set `TCLAUDE_BROWSER_PORT` to use a port other than 9333.
 
 ## How it works
 

@@ -1,14 +1,16 @@
 #!/bin/sh
-# tclaude v1.2.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.3.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 TOOL_NAME=tclaude
 TOOL_REPO=zharfanug/tclaude
-TOOL_VERSION=1.2.0
+TOOL_VERSION=1.3.0
 
 # Logging and colors.
 
-LOG_FILE=${LOG_FILE:-/tmp/${TOOL_NAME}.log}
+# Copy log lines to LOG_FILE when LOG_TO_FILE=true (units of the old diskmon
+# set both). No default file: a fixed name in /tmp could be a planted link.
+LOG_FILE=${LOG_FILE:-}
 LOG_TO_FILE=${LOG_TO_FILE:-false}
 
 # shellcheck disable=SC2034
@@ -36,7 +38,7 @@ log_format() {
     *)     printf '%s\n' "$_zn_msg" ;;
   esac
 
-  if [ "$LOG_TO_FILE" = "true" ]; then
+  if [ "$LOG_TO_FILE" = "true" ] && [ -n "$LOG_FILE" ]; then
     printf '%s\n' "$_zn_msg" >>"$LOG_FILE"
   fi
 }

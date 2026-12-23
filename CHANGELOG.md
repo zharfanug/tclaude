@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.0 - 2026-12-24
+
+### Added
+- Profiles: `tclaude add NAME [PATH] -p PROFILE` and `/add NAME [PATH] -p PROFILE` in Telegram. One profile so far, `browser`: the session gets its own window in a Chromium shared by all browser sessions (one profile, so logins are shared), and the Chrome DevTools MCP server, attached to it. See "Browser profile" in the README.
+- `ls`, `/ls` and `status NAME` show the profile; `status NAME` shows whether the session's browser window is open.
+- `restore NAME` reopens the browser window of a running browser session; the service brings the browser back on its own for running browser sessions (e.g. after logging in to the desktop).
+
 ## v1.2.0 - 2026-12-10
 
 ### Changed

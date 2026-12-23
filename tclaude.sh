@@ -1,14 +1,16 @@
 #!/bin/sh
-# tclaude v1.2.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.3.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 TOOL_NAME=tclaude
 TOOL_REPO=zharfanug/tclaude
-TOOL_VERSION=1.2.0
+TOOL_VERSION=1.3.0
 
 # Logging and colors.
 
-LOG_FILE=${LOG_FILE:-/tmp/${TOOL_NAME}.log}
+# Copy log lines to LOG_FILE when LOG_TO_FILE=true (units of the old diskmon
+# set both). No default file: a fixed name in /tmp could be a planted link.
+LOG_FILE=${LOG_FILE:-}
 LOG_TO_FILE=${LOG_TO_FILE:-false}
 
 # shellcheck disable=SC2034
@@ -36,7 +38,7 @@ log_format() {
     *)     printf '%s\n' "$_zn_msg" ;;
   esac
 
-  if [ "$LOG_TO_FILE" = "true" ]; then
+  if [ "$LOG_TO_FILE" = "true" ] && [ -n "$LOG_FILE" ]; then
     printf '%s\n' "$_zn_msg" >>"$LOG_FILE"
   fi
 }
@@ -417,9 +419,10 @@ zn_require_python() {
 # -I: ignore PYTHON* variables, user site-packages and the current folder.
 zn_py_exec() {
   exec python3 -I -u - "$@" <<'ZN_PY_EOF'
-# tclaude v1.2.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.3.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import base64
 import calendar
 import errno
 import fcntl
@@ -433,6 +436,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -906,7 +910,7 @@ def zn_get(url, timeout=15, max_bytes=256 << 20, headers=None):
 # the command line or a Telegram bot.
 #
 # Run by the shell part of tclaude (never by hand): python3 - CMD ARGS
-#   add NAME [PATH] [-- CLAUDE_ARGS...]
+#   add NAME [PATH] [-p PROFILE] [-- CLAUDE_ARGS...]
 #   rm NAME | ls | status [NAME] | restore [NAME...] | save
 #   run       the service: restore sessions, keep their records fresh, bot
 #   check     getMe with the configured token: prints @username
@@ -916,6 +920,8 @@ def zn_get(url, timeout=15, max_bytes=256 << 20, headers=None):
 #   TCLAUDE_API_URL     Telegram API base (tests), https://api.telegram.org
 #   TCLAUDE_CLAUDE_DIR  Claude's folder (sessions/, projects/), ~/.claude
 #   TCLAUDE_WAIT        overrides link_wait (tests)
+#   TCLAUDE_BROWSER_PORT  DevTools port of the shared browser, 9333
+#   TCLAUDE_BROWSER       browser to run (tests), else chromium / google-chrome-stable
 
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$')
 URL_RE = re.compile(r'https://claude\.ai/code[^\s"\'<>)\]]*')
@@ -1247,6 +1253,13 @@ def launch(name, rec, resume):
     """Type the claude command into the session's shell; wait for the
     Remote Control link. Returns (url or None, note)."""
     argv = [claude_bin(), '-n', name, '--remote-control', name] + list(rec.get('args') or []) + resume
+    pnote = ''
+    if rec.get('profile') == 'browser':
+        browser_mcp_conf()
+        try:
+            pnote = open_window(name, rec)
+        except (Fail, OSError) as exc:
+            pnote = 'browser not started: %s' % exc
     tmux_ok('send-keys', '-t', '=%s:' % name, ' '.join(shlex.quote(a) for a in argv), 'Enter')
     wait = CONF.get('link_wait_s', 30)
     url, note, trusted, meta = None, '', False, {}
@@ -1272,7 +1285,7 @@ def launch(name, rec, resume):
     if meta.get('sessionId'):
         fields['sid'] = meta['sessionId']
     update_record(name, **fields)
-    return url, note
+    return url, '; '.join(x for x in (pnote, note) if x)
 
 def answer_trust(name):
     """Move the menu cursor (the line with \u276f or >) to the 'Yes ... trust'
@@ -1319,17 +1332,22 @@ def session_args(conf, extra):
             out += [flag, conf[key]]
     return out + extra
 
-def cmd_add(conf, name, path, extra, from_bot=False):
+def cmd_add(conf, name, path, extra, from_bot=False, profile=''):
     check_name(name)
+    check_profile(profile)
     full = resolve_path(conf, path, from_bot)
-    args = session_args(conf, extra)
     claude_bin()
+    if profile == 'browser':
+        check_browser_tools()
+        if not browser_info():
+            desktop_env()       # fail now, not after Claude started without its browser
+    args = session_args(conf, profile_args(name, profile) + list(extra or []))
     with Store() as s:
         if name in s.data:
             raise Fail('Session %s already exists (see: tclaude ls)' % name)
         if tmux_exists(name):
             raise Fail('A tmux session named %s already exists (not started by tclaude)' % name)
-        s.data[name] = {'path': full, 'args': args, 'created': int(time.time()), 'sid': '', 'url': '',
+        s.data[name] = {'path': full, 'args': args, 'profile': profile, 'created': int(time.time()), 'sid': '', 'url': '',
                         'boot': boot_id(), 'claude': True, 'starting': int(time.time())}
     try:
         tmux_ok('new-session', '-d', '-s', name, '-c', full, '-x', '200', '-y', '50')
@@ -1368,6 +1386,8 @@ def cmd_rm(conf, name):
     if rec is None:
         raise Fail('No tclaude session named %s (see: tclaude ls)' % name)
     msg = 'Removed %s' % name
+    if rec.get('profile') == 'browser':
+        close_window(name, rec)
     if tmux_exists(name):
         if not tmux_ours(name):
             with Store() as s:
@@ -1435,15 +1455,17 @@ def cmd_ls(conf, for_bot=False):
         st, _, _ = session_state(name, rec)
         if st == 'closed' and not rec.get('closed'):
             continue        # forgotten
-        rows.append((name, short(rec['path']), st, when(rec.get('created')), rec.get('url') or '-'))
+        rows.append((name, short(rec['path']), rec.get('profile') or '-', st, when(rec.get('created')),
+                     rec.get('url') or '-'))
     if not rows:
         return cmd_ls(conf, for_bot)
     if for_bot:
         out = []
-        for name, path, st, created, url in rows:
-            out.append('• %s: %s, %s' % (name, st, path) + ('\n  %s' % url if url != '-' else ''))
+        for name, path, prof, st, created, url in rows:
+            out.append('• %s: %s, %s%s' % (name, st, path, ', ' + prof if prof != '-' else '')
+                       + ('\n  %s' % url if url != '-' else ''))
         return 'Sessions:\n' + '\n'.join(out)
-    return table(rows, ('NAME', 'FOLDER', 'STATE', 'CREATED', 'REMOTE CONTROL'))
+    return table(rows, ('NAME', 'FOLDER', 'PROFILE', 'STATE', 'CREATED', 'REMOTE CONTROL'))
 
 def cmd_status_one(conf, name):
     check_name(name)
@@ -1461,6 +1483,8 @@ def cmd_status_one(conf, name):
         lines.append(('Claude', 'pid %d%s' % (pid, ', v' + meta['version'] if meta.get('version') else '')))
         if meta.get('updatedAt'):
             lines.append(('Last active', when(meta['updatedAt'] / 1000.0)))
+    if rec.get('profile') == 'browser':
+        lines.append(('Profile', 'browser: %s' % browser_state(name, rec)))
     lines.append(('Conversation', rec.get('sid') or '-'))
     lines.append(('Remote Control', rec.get('url') or '-'))
     lines.append(('Claude flags', ' '.join(shlex.quote(a) for a in rec.get('args') or []) or '-'))
@@ -1529,7 +1553,13 @@ def cmd_restore(conf, names, auto=False):
                 continue
             if find_claude(name)[0]:
                 if names:
-                    out.append('%s: already running' % name)
+                    msg = '%s: already running' % name
+                    if rec.get('profile') == 'browser':
+                        try:
+                            msg += ' (%s)' % open_window(name, rec)
+                        except (Fail, OSError) as exc:
+                            msg += ' (browser: %s)' % exc
+                    out.append(msg)
                 continue
             if not names:
                 continue        # an open shell without Claude is a state to keep
@@ -1570,6 +1600,325 @@ def cmd_restore(conf, names, auto=False):
         return 'Nothing to restore'
     return '\n'.join(out)
 
+# ------------------------------------------------------------------ profiles
+# A profile adds tools to a session. Only one so far, built in:
+#   browser   one shared Chromium (profile folder $TCLAUDE_HOME/browser/profile,
+#             DevTools on 127.0.0.1:BROWSER_PORT), a window per session, and
+#             the chrome-devtools MCP server in Claude, attached to it.
+PROFILES = ('browser',)
+BROWSER_MCP = 'chrome-devtools-mcp@latest'
+BROWSER_BINS = ('chromium', 'chromium-browser', 'google-chrome-stable', 'google-chrome')
+
+def check_profile(profile):
+    if profile and profile not in PROFILES:
+        raise Fail('Unknown profile %s (profiles: %s)' % (profile, ', '.join(PROFILES)))
+
+def browser_port():
+    return int(os.environ.get('TCLAUDE_BROWSER_PORT') or 9333)
+
+def browser_dir():
+    d = os.path.join(data_dir(), 'browser')
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+def browser_bin():
+    for b in ([os.environ['TCLAUDE_BROWSER']] if os.environ.get('TCLAUDE_BROWSER') else BROWSER_BINS):
+        path = shutil.which(b)
+        if path:
+            return path
+    raise Fail('No Chromium found: install it (Debian: sudo apt-get install chromium)')
+
+def desktop_env():
+    """The environment for the browser: DISPLAY/WAYLAND_DISPLAY/XAUTHORITY
+    from this process, else from the systemd user manager (the service may
+    have started before the desktop login)."""
+    env = dict(os.environ)
+    if not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')):
+        try:
+            out = subprocess.run(['systemctl', '--user', 'show-environment'], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ''
+        for line in out.splitlines():
+            k, _, v = line.partition('=')
+            if k in ('DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
+                env.setdefault(k, v)
+    if not (env.get('DISPLAY') or env.get('WAYLAND_DISPLAY')):
+        raise Fail('No desktop to show the browser on (DISPLAY is not set): log in to the desktop first')
+    return env
+
+class Cdp:
+    """Minimal Chrome DevTools Protocol client: one WebSocket to the browser
+    target, JSON commands, replies matched by id (events are skipped)."""
+
+    def __init__(self, ws_url, timeout=15):
+        u = urllib.parse.urlparse(ws_url)
+        self.sock = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(('GET %s HTTP/1.1\r\nHost: %s:%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                           'Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n'
+                           % (u.path or '/', u.hostname, u.port, key)).encode())
+        head = b''
+        while b'\r\n\r\n' not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise OSError('DevTools closed the connection')
+            head += chunk
+        head, self.buf = head.split(b'\r\n\r\n', 1)
+        if b' 101 ' not in head.split(b'\r\n', 1)[0]:
+            raise OSError('DevTools refused the WebSocket: %s' % head.split(b'\r\n', 1)[0].decode('latin-1'))
+        self.next_id = 0
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise OSError('DevTools closed the connection')
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _frame(self):
+        b0, b1 = self._read(2)
+        n = b1 & 0x7f
+        if n == 126:
+            n = struct.unpack('>H', self._read(2))[0]
+        elif n == 127:
+            n = struct.unpack('>Q', self._read(8))[0]
+        mask = self._read(4) if b1 & 0x80 else None
+        data = self._read(n)
+        if mask:
+            data = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+        return b0 & 0x80, b0 & 0x0f, data
+
+    def _message(self):
+        parts = []
+        while True:
+            fin, op, data = self._frame()
+            if op == 8:
+                raise OSError('DevTools closed the connection')
+            if op == 9:         # ping: answer, keep reading
+                self._send(10, data)
+                continue
+            if op in (0, 1, 2):
+                parts.append(data)
+                if fin:
+                    return b''.join(parts)
+
+    def _send(self, op, data):
+        n = len(data)
+        if n < 126:
+            head = struct.pack('>BB', 0x80 | op, 0x80 | n)
+        elif n < 1 << 16:
+            head = struct.pack('>BBH', 0x80 | op, 0x80 | 126, n)
+        else:
+            head = struct.pack('>BBQ', 0x80 | op, 0x80 | 127, n)
+        mask = os.urandom(4)
+        self.sock.sendall(head + mask + bytes(c ^ mask[i % 4] for i, c in enumerate(data)))
+
+    def call(self, method, **params):
+        self.next_id += 1
+        my = self.next_id
+        self._send(1, json.dumps({'id': my, 'method': method, 'params': params}).encode())
+        while True:
+            msg = json.loads(self._message().decode('utf-8', 'replace'))
+            if msg.get('id') == my:
+                if 'error' in msg:
+                    raise OSError('%s: %s' % (method, msg['error'].get('message', msg['error'])))
+                return msg.get('result') or {}
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+def devtools_version():
+    """/json/version of whatever listens on our port, or None."""
+    status, body, _ = zn_get('http://127.0.0.1:%d/json/version' % browser_port(), timeout=3)
+    if status != 200:
+        return None
+    try:
+        info = json.loads(body.decode('utf-8', 'replace'))
+    except ValueError:
+        info = {}
+    if not info.get('webSocketDebuggerUrl'):
+        raise Fail('Port %d is used by something else than a browser' % browser_port())
+    return info
+
+def browser_info():
+    """/json/version of our browser, or None if nothing answers. Fails if
+    another browser answers: ours is the one whose id (new at every start)
+    tclaude saved when it started it."""
+    info = devtools_version()
+    if not info:
+        return None
+    try:
+        with open(os.path.join(browser_dir(), 'current')) as fh:
+            ours = fh.read().strip() == browser_id(info)
+    except OSError:
+        ours = False
+    if not ours:
+        raise Fail('Port %d is used by another browser, not tclaude\'s (set TCLAUDE_BROWSER_PORT)' % browser_port())
+    return info
+
+def cdp():
+    info = browser_info()
+    if not info:
+        raise Fail('The browser is not running')
+    return Cdp(info['webSocketDebuggerUrl'])
+
+def window_url(name):
+    return 'data:text/html,<title>tclaude: %s</title><h2>tclaude session %s</h2>' % (name, name)
+
+def browser_id(info):
+    """Changes with every browser start: a window id is only valid with it."""
+    return info['webSocketDebuggerUrl'].rsplit('/', 1)[-1]
+
+def ensure_browser(first=''):
+    """Start the shared browser if it isn't running; its first window is
+    for session FIRST. Returns True if it was started."""
+    if browser_info():
+        return False
+    prof = os.path.join(browser_dir(), 'profile')
+    argv = [browser_bin(), '--user-data-dir=' + prof, '--remote-debugging-address=127.0.0.1',
+            '--remote-debugging-port=%d' % browser_port(), '--no-first-run', '--no-default-browser-check',
+            window_url(first) if first else 'about:blank']
+    env = desktop_env()
+    with open(os.path.join(browser_dir(), 'browser.log'), 'ab') as logf:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf, env=env,
+                         start_new_session=True, cwd=browser_dir())
+    end = time.monotonic() + 20
+    while time.monotonic() < end:
+        time.sleep(0.5)
+        info = devtools_version()
+        if info:
+            with open(os.path.join(browser_dir(), 'current'), 'w') as fh:
+                fh.write(browser_id(info) + '\n')
+            return True
+    raise Fail('The browser did not start (see %s)' % short(os.path.join(browser_dir(), 'browser.log')))
+
+def page_targets(c):
+    return [t for t in c.call('Target.getTargets').get('targetInfos', []) if t.get('type') == 'page']
+
+def session_window(c, info, name, rec):
+    """Window id of session NAME in this browser run, or None."""
+    win = rec.get('window') or []
+    if len(win) == 2 and win[0] == browser_id(info):
+        ids = set()
+        for t in page_targets(c):
+            try:
+                ids.add(c.call('Browser.getWindowForTarget', targetId=t['targetId'])['windowId'])
+            except OSError:
+                pass
+        if win[1] in ids:
+            return win[1]
+    return None
+
+def open_window(name, rec):
+    """Make sure the browser runs and session NAME has its window. Returns a
+    short note for the user."""
+    started = ensure_browser(first=name)
+    info = browser_info()
+    c = Cdp(info['webSocketDebuggerUrl'])
+    try:
+        if session_window(c, info, name, rec):
+            return 'browser window already open'
+        target = None
+        if started:     # the browser's first window was opened for this session
+            for t in page_targets(c):
+                if t.get('url') == window_url(name):
+                    target = t['targetId']
+        if not target:
+            target = c.call('Target.createTarget', url=window_url(name), newWindow=True)['targetId']
+        wid = c.call('Browser.getWindowForTarget', targetId=target)['windowId']
+    finally:
+        c.close()
+    update_record(name, window=[browser_id(info), wid])
+    rec['window'] = [browser_id(info), wid]
+    return 'browser started, window opened' if started else 'browser window opened'
+
+def close_window(name, rec):
+    """Close session NAME's window; the browser itself when no other browser
+    session is left. Never fails: a gone browser is fine."""
+    try:
+        info = browser_info()
+        if not info:
+            return
+        c = Cdp(info['webSocketDebuggerUrl'])
+        try:
+            wid = session_window(c, info, name, rec)
+            others = [n for n, r in records().items() if n != name and r.get('profile') == 'browser']
+            if not others:
+                c.call('Browser.close')
+                return
+            if wid is None:
+                return
+            for t in page_targets(c):
+                try:
+                    if c.call('Browser.getWindowForTarget', targetId=t['targetId'])['windowId'] == wid:
+                        c.call('Target.closeTarget', targetId=t['targetId'])
+                except OSError:
+                    pass
+        finally:
+            c.close()
+    except (Fail, OSError) as exc:
+        log_warn('%s: could not close its browser window: %s' % (name, exc))
+
+def browser_state(name, rec):
+    try:
+        info = browser_info()
+        if not info:
+            return 'browser not running (tclaude restore %s starts it)' % name
+        c = Cdp(info['webSocketDebuggerUrl'])
+        try:
+            wid = session_window(c, info, name, rec)
+        finally:
+            c.close()
+        return ('window open, DevTools on 127.0.0.1:%d' % browser_port() if wid
+                else 'browser running, but this session has no window (tclaude restore %s)' % name)
+    except (Fail, OSError) as exc:
+        return str(exc)
+
+def browser_prompt(name):
+    return ('You have a Chromium browser through the chrome-devtools MCP server. It is shared with other '
+            'Claude sessions (same profile and logins, one window each). Your window is the one whose first '
+            'tab is titled "tclaude: %s". Use only that tab and the pages you open yourself; never use, '
+            'navigate or close tabs of other sessions, and never close the browser.' % name)
+
+def browser_mcp_conf():
+    """Write the MCP config the browser sessions use (rewritten every start,
+    so a changed port applies on the next start); returns its path."""
+    path = os.path.join(browser_dir(), 'mcp.json')
+    doc = {'mcpServers': {'chrome-devtools': {
+        'command': 'npx',
+        'args': ['-y', BROWSER_MCP, '--browser-url=http://127.0.0.1:%d' % browser_port(),
+                 '--no-usage-statistics', '--no-performance-crux']}}}
+    zn_write_json(path, doc)
+    return path
+
+def check_browser_tools():
+    """Fail early if the browser profile can't work here: no Chromium, no
+    npx, or the MCP server can't be fetched (first run downloads it)."""
+    browser_bin()
+    if not shutil.which('npx'):
+        raise Fail('npx not found: the browser profile needs Node.js (Debian: sudo apt-get install nodejs npm)')
+    try:
+        r = subprocess.run(['npx', '-y', BROWSER_MCP, '--help'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise Fail('Getting %s with npx took over 5 minutes' % BROWSER_MCP)
+    except OSError as exc:
+        raise Fail('Could not run npx: %s' % exc)
+    if r.returncode != 0:
+        raise Fail('npx could not run %s: %s' % (BROWSER_MCP, (r.stderr.strip().splitlines() or ['?'])[-1]))
+
+def profile_args(name, profile):
+    """Claude flags a profile adds (stored in the session record)."""
+    if profile == 'browser':
+        return ['--mcp-config', browser_mcp_conf(), '--append-system-prompt', browser_prompt(name)]
+    return []
+
 # ------------------------------------------------------------------ Telegram
 def api(conf, method, fields, timeout=20):
     base = (os.environ.get('TCLAUDE_API_URL') or 'https://api.telegram.org').rstrip('/')
@@ -1594,13 +1943,34 @@ def send(conf, text, reply_to=None):
         log_warn('Telegram sendMessage failed: %s' % ((doc or {}).get('description') or err or status))
 
 BOT_HELP = """tclaude: Claude Code sessions in tmux, with Remote Control
-/add NAME [PATH]: start a session (PATH inside the base folder, default: the base folder)
+/add NAME [PATH] [-p PROFILE]: start a session (PATH inside the base folder, default: the base folder)
+   -p browser: with a Chromium window and the chrome-devtools MCP (logins shared by all browser sessions)
 /rm NAME: end Claude and its tmux session
 /ls: list sessions
 /status NAME: details of one session, with its last messages
 /restore [NAME]: bring back stopped sessions
 /save: save the state of every session now
 /help: this list"""
+
+def take_profile(args):
+    """Remove -p PROFILE (or -pPROFILE, --profile[=]PROFILE) from args."""
+    out, profile, i = [], '', 0
+    while i < len(args):
+        a = args[i]
+        if a in ('-p', '--profile'):
+            if i + 1 >= len(args):
+                raise Fail('%s needs a profile name (profiles: %s)' % (a, ', '.join(PROFILES)))
+            profile, i = args[i + 1], i + 2
+            continue
+        if a.startswith('--profile='):
+            profile = a.split('=', 1)[1]
+        elif a.startswith('-p') and len(a) > 2:
+            profile = a[2:]
+        else:
+            out.append(a)
+        i += 1
+    check_profile(profile)
+    return out, profile
 
 def bot_command(conf, text):
     m = re.match(r'^/(\w+)(?:@\w+)?(?:\s+(.*))?$', text.strip(), re.S)
@@ -1612,9 +1982,10 @@ def bot_command(conf, text):
     except ValueError:
         args = rest.split()
     if cmd == 'add':
+        args, profile = take_profile(args)
         if not 1 <= len(args) <= 2:
-            raise Fail('Usage: /add NAME [PATH]')
-        return cmd_add(conf, args[0], args[1] if len(args) > 1 else '', [], from_bot=True)
+            raise Fail('Usage: /add NAME [PATH] [-p PROFILE]')
+        return cmd_add(conf, args[0], args[1] if len(args) > 1 else '', [], from_bot=True, profile=profile)
     if cmd == 'rm':
         if len(args) != 1:
             raise Fail('Usage: /rm NAME')
@@ -1717,6 +2088,14 @@ def refresh_all(conf, prev):
             notify(conf, 'exit', 'tclaude: Claude exited in %s (tmux still open; /restore %s to start it)'
                    % (name, name))
         prev[name] = st
+        if st.startswith('running') and rec.get('profile') == 'browser':
+            try:
+                if not browser_info():
+                    log('%s: %s' % (name, open_window(name, rec)))
+            except (Fail, OSError) as exc:
+                if prev.get(name + '/browser') != str(exc):
+                    log_warn('%s: browser: %s' % (name, exc))
+                prev[name + '/browser'] = str(exc)
 
 def cmd_run(conf):
     lock = zn_lock(state_path('run.lock'))
@@ -1774,9 +2153,10 @@ def main(argv):
             if '--' in args:
                 i = args.index('--')
                 args, extra = args[:i], args[i + 1:]
+            args, profile = take_profile(args)
             if not 1 <= len(args) <= 2:
-                raise Fail('Usage: tclaude add NAME [PATH] [-- CLAUDE_FLAGS...]')
-            print(cmd_add(conf, args[0], args[1] if len(args) > 1 else '', extra))
+                raise Fail('Usage: tclaude add NAME [PATH] [-p PROFILE] [-- CLAUDE_FLAGS...]')
+            print(cmd_add(conf, args[0], args[1] if len(args) > 1 else '', extra, profile=profile))
         elif cmd == 'rm':
             if len(args) != 1:
                 raise Fail('Usage: tclaude rm NAME')
@@ -1825,7 +2205,7 @@ NL='
 
 show_help() {
   cat <<EOF
-Usage: $TOOL_NAME add NAME [PATH] [-- CLAUDE_FLAGS...]
+Usage: $TOOL_NAME add NAME [PATH] [-p PROFILE] [-- CLAUDE_FLAGS...]
        $TOOL_NAME rm NAME
        $TOOL_NAME ls
        $TOOL_NAME status [NAME]
@@ -1844,6 +2224,9 @@ Sessions:
                     Remote Control link. A PATH without a leading / is
                     inside the base folder; no PATH = the base folder.
                     Flags after -- go to claude (on top of the configured ones)
+                    -p browser: also a window of a shared Chromium (one
+                    profile, logins shared by all browser sessions) and the
+                    chrome-devtools MCP server; needs chromium and npx
   rm NAME           End Claude and the tmux session NAME
   ls                List sessions
   status            Service, bot settings and sessions
@@ -2364,7 +2747,7 @@ main() {
   shift
   case $_cmd in
     add)
-      [ $# -ge 1 ] || die "Usage: $TOOL_NAME add NAME [PATH] [-- CLAUDE_FLAGS...]"
+      [ $# -ge 1 ] || die "Usage: $TOOL_NAME add NAME [PATH] [-p PROFILE] [-- CLAUDE_FLAGS...]"
       py add "$@"
       ;;
     rm) py rm "$@" ;;
