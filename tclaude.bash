@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# tclaude v1.3.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.4.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 TOOL_NAME=tclaude
 TOOL_REPO=zharfanug/tclaude
-TOOL_VERSION=1.3.0
+TOOL_VERSION=1.4.0
 
 # Logging and colors.
 
@@ -419,7 +419,7 @@ zn_require_python() {
 # -I: ignore PYTHON* variables, user site-packages and the current folder.
 zn_py_exec() {
   exec python3 -I -u - "$@" <<'ZN_PY_EOF'
-# tclaude v1.3.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.4.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import base64
@@ -912,6 +912,8 @@ def zn_get(url, timeout=15, max_bytes=256 << 20, headers=None):
 # Run by the shell part of tclaude (never by hand): python3 - CMD ARGS
 #   add NAME [PATH] [-p PROFILE] [-- CLAUDE_ARGS...]
 #   rm NAME | ls | status [NAME] | restore [NAME...] | save
+#   restart [-f] NAME | history [COUNT|all]
+#   resume ID [-n NAME] [-p PROFILE] [-- CLAUDE_ARGS...]
 #   run       the service: restore sessions, keep their records fresh, bot
 #   check     getMe with the configured token: prints @username
 #             (exit 2: token rejected, 1: no answer)
@@ -1332,23 +1334,32 @@ def session_args(conf, extra):
             out += [flag, conf[key]]
     return out + extra
 
-def cmd_add(conf, name, path, extra, from_bot=False, profile=''):
-    check_name(name)
-    check_profile(profile)
-    full = resolve_path(conf, path, from_bot)
+def check_start(profile):
+    """Fail now, not after Claude started without its browser."""
     claude_bin()
     if profile == 'browser':
         check_browser_tools()
         if not browser_info():
-            desktop_env()       # fail now, not after Claude started without its browser
-    args = session_args(conf, profile_args(name, profile) + list(extra or []))
+            desktop_env()
+
+def cmd_add(conf, name, path, extra, from_bot=False, profile=''):
+    check_name(name)
+    check_profile(profile)
+    full = resolve_path(conf, path, from_bot)
+    check_start(profile)
+    return start_session(conf, name, full, profile, extra, '')
+
+def start_session(conf, name, full, profile, extra, sid):
+    """New record + tmux session + Claude; SID: the conversation to resume."""
+    extra = list(extra or [])
+    args = session_args(conf, profile_args(name, profile) + extra)
     with Store() as s:
         if name in s.data:
             raise Fail('Session %s already exists (see: tclaude ls)' % name)
         if tmux_exists(name):
             raise Fail('A tmux session named %s already exists (not started by tclaude)' % name)
-        s.data[name] = {'path': full, 'args': args, 'profile': profile, 'created': int(time.time()), 'sid': '', 'url': '',
-                        'boot': boot_id(), 'claude': True, 'starting': int(time.time())}
+        s.data[name] = {'path': full, 'args': args, 'extra': extra, 'profile': profile, 'created': int(time.time()),
+                        'sid': sid, 'url': '', 'boot': boot_id(), 'claude': True, 'starting': int(time.time())}
     try:
         tmux_ok('new-session', '-d', '-s', name, '-c', full, '-x', '200', '-y', '50')
         tmux_ok('set-option', '-t', '=%s:' % name, TAG, '1')
@@ -1356,8 +1367,8 @@ def cmd_add(conf, name, path, extra, from_bot=False, profile=''):
         with Store() as s:
             s.data.pop(name, None)
         raise
-    url, note = launch(name, records()[name], [])
-    return started_msg(name, full, url, note, 'Started')
+    url, note = launch(name, records()[name], ['--resume', sid] if sid else [])
+    return started_msg(name, full, url, note, 'Resumed' if sid else 'Started')
 
 def stop_tmux(name):
     """End Claude (Ctrl-C twice) and the tmux session; TERM what's left.
@@ -1530,7 +1541,7 @@ def cmd_save(conf):
 def resume_args(rec):
     if transcript(rec.get('sid')):
         return ['--resume', rec['sid']]
-    if project_has_history(rec['path']):
+    if not rec.get('sid') and project_has_history(rec['path']):
         return ['--continue']
     return []
 
@@ -1599,6 +1610,222 @@ def cmd_restore(conf, names, auto=False):
     if not out and not auto:
         return 'Nothing to restore'
     return '\n'.join(out)
+
+# ------------------------------------------------------------------ restart
+def session_extra(conf, rec):
+    """The Claude flags given to add after --. Records of v1.3 and older only
+    have the joined flags: claude_args, permission mode/model/effort (in that
+    order), profile flags, extra flags; take the last part of those."""
+    if 'extra' in rec:
+        return list(rec['extra'])
+    args = list(rec.get('args') or [])
+    if rec.get('profile') == 'browser' and '--append-system-prompt' in args:
+        return args[args.index('--append-system-prompt') + 2:]
+    order = ('--permission-mode', '--model', '--effort')
+    first = [i for i, a in enumerate(args) if a in order]
+    if not first:
+        base = shlex.split(conf.get('claude_args') or '')
+        return args[len(base):] if args[:len(base)] == base else args
+    i, rank = first[0], -1
+    while i < len(args) and args[i] in order and order.index(args[i]) > rank:
+        rank = order.index(args[i])
+        i += 2
+    return args[i:]
+
+def exit_claude(name):
+    """End the Claude in tmux session NAME, keeping the session: Ctrl-C (the
+    first ones may only stop its work or clear its input), then TERM."""
+    for _ in range(6):
+        tmux('send-keys', '-t', '=%s:' % name, 'C-c')
+        time.sleep(1)
+        if not find_claude(name)[0]:
+            return
+    for i in range(10):
+        pid = find_claude(name)[0]
+        if not pid:
+            return
+        if i == 0:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        time.sleep(1)
+    raise Fail('Claude in %s does not exit, end it yourself: tmux attach -t %s' % (name, name))
+
+def cmd_restart(conf, args):
+    """Exit Claude and start it again with the current settings, in the same
+    conversation."""
+    force = '-f' in args
+    args = [a for a in args if a != '-f']
+    if len(args) != 1:
+        raise Fail('Usage: restart [-f] NAME')
+    name = args[0]
+    check_name(name)
+    rec = records().get(name)
+    if rec is None:
+        raise Fail('No tclaude session named %s (see: tclaude ls)' % name)
+    st, pid, meta = session_state(name, rec)
+    if st == 'closed' and not rec.get('closed'):
+        raise Fail('%s was closed (its tmux session ended), so tclaude forgot it' % name)
+    if st == 'name taken':
+        raise Fail('The tmux session %s was not started by tclaude' % name)
+    if tmux_exists(name) and os.getpid() in descendants(pane_pids(name)):
+        raise Fail('%s can\'t be restarted from inside itself: use another terminal or Telegram' % name)
+    # shell: idle, but a command it started still runs in the background
+    if pid and meta.get('status') in ('busy', 'shell') and not force:
+        raise Fail('%s is working; wait until it is done, or stop its work with: restart -f %s' % (name, name))
+    extra = session_extra(conf, rec)
+    new = session_args(conf, profile_args(name, rec.get('profile') or '') + extra)
+    if pid:
+        update_record(name, starting=int(time.time()))
+        try:
+            exit_claude(name)
+        except Fail:
+            update_record(name, starting=0)
+            raise
+    update_record(name, args=new, extra=extra)
+    return cmd_restore(conf, [name])
+
+# ------------------------------------------------------------------ history
+def conversation(path, tail=1 << 18):
+    """What a transcript says about itself: {sid, name, title, prompt, ts
+    (epoch), path (folder it belongs to)}; None if it has no prompt. Claude
+    repeats the name and last prompt every turn, so its ends are enough."""
+    try:
+        with open(path, 'rb') as fh:
+            head = fh.read(1 << 17)
+            size = fh.seek(0, 2)
+            fh.seek(max(len(head), size - tail))
+            data = fh.read()
+            mtime = os.fstat(fh.fileno()).st_mtime
+    except OSError:
+        return None
+    out = {'sid': os.path.basename(path)[:-6], 'name': '', 'title': '', 'prompt': '', 'ts': 0, 'path': ''}
+    folder = os.path.basename(os.path.dirname(path))
+    first = typed = ''
+    for line in (head + b'\n' + data).decode('utf-8', 'replace').split('\n'):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue            # cut off by the read, or not a record
+        if not isinstance(row, dict):
+            continue
+        kind = row.get('type')
+        cwd = row.get('cwd')
+        if isinstance(cwd, str) and cwd:
+            first = first or cwd
+            if not out['path'] and re.sub(r'[^A-Za-z0-9]', '-', cwd) == folder:
+                out['path'] = cwd
+        for want, key, field in (('custom-title', 'name', 'customTitle'), ('agent-name', 'name', 'agentName'),
+                                 ('ai-title', 'title', 'aiTitle'), ('last-prompt', 'prompt', 'lastPrompt')):
+            if kind == want and row.get(field):
+                out[key] = str(row[field])
+        if kind in ('user', 'assistant') and not row.get('isSidechain'):
+            try:
+                out['ts'] = calendar.timegm(time.strptime(row['timestamp'][:19], '%Y-%m-%dT%H:%M:%S'))
+            except (KeyError, TypeError, ValueError):
+                pass
+            text = _text_of((row.get('message') or {}).get('content')).strip()
+            if kind == 'user' and text and not row.get('isMeta') and not text.startswith('<'):
+                typed = text
+    out['prompt'] = out['prompt'] or typed
+    out['path'] = out['path'] or first
+    out['ts'] = out['ts'] or mtime
+    if not out['prompt']:
+        return None
+    if not out['name'] and size > tail and tail < 1 << 23:
+        return conversation(path, 1 << 23)      # one very long turn at the end
+    return out
+
+def in_base(conf, path):
+    full = os.path.realpath(path)
+    return full == conf['base'] or full.startswith(conf['base'].rstrip('/') + '/')
+
+def open_conversations():
+    """conversation id -> where it is open (or kept): a tclaude session name,
+    or '' for a Claude tclaude didn't start."""
+    out = {}
+    for path in glob.glob(os.path.join(claude_dir(), 'sessions', '*.json')):
+        meta = zn_read_json(path)
+        pid = os.path.basename(path)[:-5]
+        if isinstance(meta, dict) and meta.get('sessionId') and pid.isdigit() and os.path.exists('/proc/' + pid):
+            out[meta['sessionId']] = ''
+    for name, rec in records().items():
+        st, _, _ = session_state(name, rec)     # refreshes rec['sid']
+        if rec.get('sid') and (st != 'closed' or rec.get('closed')):
+            out[rec['sid']] = name
+    return out
+
+def cmd_history(conf, args, for_bot=False):
+    count = 10 if for_bot else 20
+    if len(args) > 1 or (args and args[0] != 'all' and not re.match(r'^[1-9][0-9]{0,5}$', args[0])):
+        raise Fail('Usage: history [COUNT|all]')
+    if args:
+        count = 10 ** 6 if args[0] == 'all' else int(args[0])
+    if for_bot:
+        count = min(count, 15)      # what fits in a Telegram message
+    convs = [conversation(p) for p in glob.glob(os.path.join(claude_dir(), 'projects', '*', '*.jsonl'))]
+    convs = [c for c in convs if c and (not for_bot or in_base(conf, c['path']))]
+    convs.sort(key=lambda c: c['ts'], reverse=True)
+    if not convs:
+        return 'No conversations found'
+    opened = open_conversations()
+    rows = []
+    for c in convs[:count]:
+        where = opened.get(c['sid'])
+        rows.append((c['sid'], clip(c['name'] or '-', 24), short(c['path']) if c['path'] else '-', when(c['ts']),
+                     '-' if where is None else where or 'other', clip(c['title'] or c['prompt'], 60)))
+    more = '%d of %d conversations' % (len(rows), len(convs))
+    if for_bot:
+        return ('Conversations, newest first (%s):\n' % more + '\n'.join(
+            '• %s: %s, %s%s\n  %s\n  %s' % (name, path, ts, '' if where == '-' else ', open in ' + where, text, sid)
+            for sid, name, path, ts, where, text in rows) + '\nOpen one: /resume ID [-n NAME] [-p browser]')
+    out = table(rows, ('ID', 'NAME', 'FOLDER', 'LAST MESSAGE', 'OPEN IN', 'ABOUT'))
+    return out + ('\n\n%s (tclaude history all)' % more if len(rows) < len(convs) else '')
+
+def take_name(args):
+    """Remove -n NAME from args."""
+    if '-n' not in args:
+        return args, ''
+    i = args.index('-n')
+    if i + 1 >= len(args):
+        raise Fail('-n needs a name')
+    check_name(args[i + 1])
+    return args[:i] + args[i + 2:], args[i + 1]
+
+def cmd_resume(conf, args, extra, from_bot=False):
+    args, profile = take_profile(args)
+    args, name = take_name(args)
+    if len(args) != 1:
+        raise Fail('Usage: resume ID [-n NAME] [-p PROFILE] (ids: tclaude history)')
+    sid = args[0].lower()
+    if not re.match(r'^[0-9a-f][0-9a-f-]{3,35}$', sid):
+        raise Fail("Invalid conversation id '%s' (see: tclaude history); its first characters are enough, at least 4"
+                   % clip(args[0], 40))
+    hits = glob.glob(os.path.join(claude_dir(), 'projects', '*', sid + '*.jsonl'))
+    if len(set(os.path.basename(h) for h in hits)) > 1:
+        raise Fail('More than one conversation starts with %s, give more of the id' % sid)
+    conv = conversation(hits[0]) if hits else None
+    if not conv or (from_bot and not in_base(conf, conv['path'])):
+        raise Fail('No conversation %s (see: tclaude history)' % sid)
+    sid = conv['sid']
+    where = open_conversations().get(sid)
+    if where:
+        raise Fail('This conversation belongs to session %s: use restore %s or restart %s, or rm %s first to open it '
+                   'another way (rm keeps the conversation)' % (where, where, where, where))
+    if where == '':
+        raise Fail('This conversation is open in a Claude that tclaude did not start; exit that one first')
+    if not name:
+        # Names given in Claude itself may have characters tclaude can't use.
+        name = re.sub(r'[^A-Za-z0-9_-]+', '-', conv['name']).strip('-_')[:32]
+        if not name:
+            raise Fail('This conversation has no name, give one: resume %s -n NAME' % sid)
+    if name in records() or tmux_exists(name):
+        raise Fail('The name %s is in use, give another: resume %s -n NAME' % (name, sid))
+    if not os.path.isdir(conv['path']):
+        raise Fail('The folder of this conversation is gone: %s' % short(conv['path']))
+    check_start(profile)
+    return start_session(conf, name, conv['path'], profile, extra, sid)
 
 # ------------------------------------------------------------------ profiles
 # A profile adds tools to a session. Only one so far, built in:
@@ -1815,6 +2042,13 @@ def session_window(c, info, name, rec):
             return win[1]
     return None
 
+def window_missing(rec):
+    """True if the session has had no window in this browser run (or the
+    browser is down), e.g. after a reboot. A window the user closed is not
+    missing: the record still has this run's browser id."""
+    info = browser_info()
+    return not info or (rec.get('window') or [None])[0] != browser_id(info)
+
 def open_window(name, rec):
     """Make sure the browser runs and session NAME has its window. Returns a
     short note for the user."""
@@ -1949,6 +2183,9 @@ BOT_HELP = """tclaude: Claude Code sessions in tmux, with Remote Control
 /ls: list sessions
 /status NAME: details of one session, with its last messages
 /restore [NAME]: bring back stopped sessions
+/restart [-f] NAME: restart Claude with the current settings, same conversation (-f: even if it is working)
+/history [COUNT]: past conversations, with their ids
+/resume ID [-n NAME] [-p PROFILE]: open a past conversation in a new session (default: its old name)
 /save: save the state of every session now
 /help: this list"""
 
@@ -1998,6 +2235,12 @@ def bot_command(conf, text):
         return cmd_status_one(conf, args[0])
     if cmd == 'restore':
         return cmd_restore(conf, args)
+    if cmd == 'restart':
+        return cmd_restart(conf, args)
+    if cmd == 'history':
+        return cmd_history(conf, args, for_bot=True)
+    if cmd == 'resume':
+        return cmd_resume(conf, args, [], from_bot=True)
     if cmd == 'save':
         return cmd_save(conf)
     if cmd in ('help', 'start'):
@@ -2084,14 +2327,15 @@ def refresh_all(conf, prev):
         if st == 'closed' and was != 'closed':
             kept = ', kept as closed' if rec.get('closed') else ', forgotten'
             notify(conf, 'close', 'tclaude: %s was closed%s' % (name, kept))
-        elif st == 'no claude' and was.startswith('running'):
+        elif st == 'no claude' and was.startswith('running') and time.time() - (rec.get('starting') or 0) > 120:
             notify(conf, 'exit', 'tclaude: Claude exited in %s (tmux still open; /restore %s to start it)'
                    % (name, name))
         prev[name] = st
         if st.startswith('running') and rec.get('profile') == 'browser':
             try:
-                if not browser_info():
+                if window_missing(rec):
                     log('%s: %s' % (name, open_window(name, rec)))
+                prev.pop(name + '/browser', None)
             except (Fail, OSError) as exc:
                 if prev.get(name + '/browser') != str(exc):
                     log_warn('%s: browser: %s' % (name, exc))
@@ -2133,6 +2377,13 @@ def cmd_run(conf):
             refresh_all(conf, prev)
     log('Stopped')
 
+def split_extra(args):
+    """(args before --, Claude flags after it)"""
+    if '--' not in args:
+        return args, []
+    i = args.index('--')
+    return args[:i], args[i + 1:]
+
 def main(argv):
     if not argv:
         raise ZnFatal('No command')
@@ -2149,10 +2400,7 @@ def main(argv):
         return 0
     try:
         if cmd == 'add':
-            extra = []
-            if '--' in args:
-                i = args.index('--')
-                args, extra = args[:i], args[i + 1:]
+            args, extra = split_extra(args)
             args, profile = take_profile(args)
             if not 1 <= len(args) <= 2:
                 raise Fail('Usage: tclaude add NAME [PATH] [-p PROFILE] [-- CLAUDE_FLAGS...]')
@@ -2171,6 +2419,13 @@ def main(argv):
             print(cmd_status_one(conf, args[0]) if args else cmd_status_all(conf))
         elif cmd == 'restore':
             print(cmd_restore(conf, args))
+        elif cmd == 'restart':
+            print(cmd_restart(conf, args))
+        elif cmd == 'history':
+            print(cmd_history(conf, args))
+        elif cmd == 'resume':
+            args, extra = split_extra(args)
+            print(cmd_resume(conf, args, extra))
         elif cmd == 'save':
             if args:
                 raise Fail('save takes no arguments')
@@ -2210,6 +2465,9 @@ Usage: $TOOL_NAME add NAME [PATH] [-p PROFILE] [-- CLAUDE_FLAGS...]
        $TOOL_NAME ls
        $TOOL_NAME status [NAME]
        $TOOL_NAME restore [NAME...]
+       $TOOL_NAME restart [-f] NAME
+       $TOOL_NAME history [COUNT|all]
+       $TOOL_NAME resume ID [-n NAME] [-p PROFILE] [-- CLAUDE_FLAGS...]
        $TOOL_NAME save
        $TOOL_NAME config [-k TOKEN] [-c CHAT] [-u IDS] [-b DIR] [-a FLAGS] [advanced]
        $TOOL_NAME start | stop
@@ -2236,6 +2494,15 @@ Sessions:
                     tmux + Claude (resuming the conversation), or the tmux
                     shell alone if Claude wasn't running. With NAME, also
                     starts Claude again in an open session without it
+  restart NAME      Exit Claude and start it again in the same conversation,
+                    with the current settings (permission mode, model,
+                    effort, flags). Refused while Claude is working; -f
+                    restarts it anyway
+  history [COUNT]   Past conversations, newest first: id, name, folder, last
+                    message, session it is open in (default 20, or 'all')
+  resume ID         Open a past conversation in a new session, in its own
+                    folder. The start of the id is enough. -n NAME: session
+                    name (default: the old one); -p browser: as for add
   save              Save the state of every session now (the service
                     does it every 2 minutes), e.g. before a reboot
 
@@ -2292,6 +2559,7 @@ Examples:
   $TOOL_NAME add api my-api
   $TOOL_NAME add scratch /tmp/x -- --model sonnet
   $TOOL_NAME status api
+  $TOOL_NAME resume 445f254a -n api2 -p browser
   $TOOL_NAME rm api
 EOF
 }
@@ -2735,7 +3003,7 @@ tool_post_update() {
 main() {
   zn_common_opt "$@"
   case $1 in
-    ''|add|rm|ls|status|restore|save|config|start|stop|-x) ;;
+    ''|add|rm|ls|status|restore|restart|history|resume|save|config|start|stop|-x) ;;
     *) die "Unknown command: $1 (see $TOOL_NAME -h)" ;;
   esac
   if [ -z "$1" ]; then
@@ -2753,6 +3021,9 @@ main() {
     rm) py rm "$@" ;;
     ls) py ls "$@" ;;
     restore) py restore "$@" ;;
+    restart) py restart "$@" ;;
+    history) py history "$@" ;;
+    resume) py resume "$@" ;;
     save) py save "$@" ;;
     status) cmd_status "$@" ;;
     config) cmd_config "$@" ;;

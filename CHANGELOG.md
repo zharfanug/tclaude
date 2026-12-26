@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.4.0 - 2026-12-27
+
+### Added
+- `restart NAME` and `/restart NAME`: exit Claude and start it again in the same conversation, with the current permission mode, model, effort and flags. Refused while Claude is working, unless you add `-f`.
+- `history [COUNT]` and `/history`: past conversations with their id, name, folder and last message.
+- `resume ID [-n NAME] [-p PROFILE]` and `/resume`: open a past conversation in a new session, under its old name or a new one, with or without a browser.
+
+### Fixed
+- After a reboot, only the first browser session got its browser window back. Now every running browser session does.
+- `restore` no longer opens another conversation of the same folder when a session's own conversation doesn't exist (e.g. nothing was typed in it yet).
+
 ## v1.3.0 - 2026-12-24
 
 ### Added

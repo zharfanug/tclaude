@@ -54,6 +54,9 @@ tclaude rm NAME
 tclaude ls
 tclaude status [NAME]
 tclaude restore [NAME...]
+tclaude restart [-f] NAME
+tclaude history [COUNT|all]
+tclaude resume ID [-n NAME] [-p PROFILE] [-- CLAUDE_FLAGS...]
 tclaude save
 tclaude config [-k TOKEN] [-c CHAT] [-u IDS] [-b DIR] [-a FLAGS] [advanced settings]
 tclaude start | stop
@@ -67,6 +70,9 @@ tclaude start | stop
 | `status` | The service, bot settings and sessions |
 | `status NAME` | Details of one session: folder, state, Claude process, conversation id, Remote Control link, permission mode, last prompt and last reply |
 | `restore [NAME...]` | Bring back sessions lost to a reboot, as they were: tmux with Claude (resuming its conversation), or the tmux shell alone if Claude wasn't running. With `NAME`, also starts Claude again in an open session where it has exited |
+| `restart NAME` | Exit Claude and start it again in the same conversation, with the current settings (permission mode, model, effort, Claude flags). Flags given to `add` after `--` and the profile are kept. Refused while Claude is working or a command it started still runs; `-f` restarts it anyway |
+| `history [COUNT]` | Past conversations, newest first: id, name, folder, last message, the session each is open in (`other`: a Claude not started by tclaude) and what it's about. Shows 20, `COUNT`, or `all` |
+| `resume ID` | Open a past conversation in a new session, in the folder it belongs to. The first characters of the id are enough (at least 4). `-n NAME` names the session (default: the conversation's old name), `-p browser` gives it a browser, and flags after `--` go to `claude` |
 | `save` | Save the state of every session now, e.g. right before a reboot. The service does it every 2 minutes |
 | `config` | Change settings (see below) |
 | `start` | Enable and (re)start the service `tclaude.service` |
@@ -77,6 +83,8 @@ tclaude start | stop
 | `-h`, `--help` | Show help |
 
 Session names may contain letters, digits, `-` and `_`, up to 32 characters.
+
+`rm` keeps the conversation: `history` lists it and `resume` opens it again. Claude Code itself deletes conversations after 30 days; set `cleanupPeriodDays` in `~/.claude/settings.json` to keep them longer.
 
 tclaude only ever touches tmux sessions it started itself (they are tagged), so your own tmux sessions are safe.
 
@@ -119,12 +127,15 @@ With a bot token and chat id set, the service answers these commands in that cha
 | `/ls` | List sessions |
 | `/status NAME` | Details of a session, with its last prompt and reply |
 | `/restore [NAME]` | Bring back stopped sessions |
+| `/restart [-f] NAME` | Restart Claude with the current settings, in the same conversation |
+| `/history [COUNT]` | Past conversations with their ids: 10, or up to 15 |
+| `/resume ID [-n NAME] [-p PROFILE]` | Open a past conversation in a new session |
 | `/save` | Save the state of every session now |
 | `/help` | The list of commands |
 
 For safety:
 - Only the configured chat is answered, and only the allowed users if `-u` is set. Everything else is ignored and logged.
-- From Telegram, only folders inside the base folder can be opened.
+- From Telegram, only folders inside the base folder can be opened, and only conversations from there are listed and resumed.
 - Flags can't be passed from Telegram: sessions get the configured Claude flags.
 - Commands older than 10 minutes (e.g. sent while the machine was off) are ignored.
 
