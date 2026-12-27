@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5.0 - 2026-12-27
+
+### Added
+- `restart NAME -p PROFILE` and `/restart NAME -p PROFILE`: give an existing session a profile (`browser`), keeping its conversation.
+- `ls` and `/ls` show each session's Claude conversation id.
+
 ## v1.4.0 - 2026-12-27
 
 ### Added

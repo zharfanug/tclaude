@@ -1,10 +1,10 @@
 #!/bin/sh
-# tclaude v1.4.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.5.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 TOOL_NAME=tclaude
 TOOL_REPO=zharfanug/tclaude
-TOOL_VERSION=1.4.0
+TOOL_VERSION=1.5.0
 
 # Logging and colors.
 
@@ -419,7 +419,7 @@ zn_require_python() {
 # -I: ignore PYTHON* variables, user site-packages and the current folder.
 zn_py_exec() {
   exec python3 -I -u - "$@" <<'ZN_PY_EOF'
-# tclaude v1.4.0 - https://github.com/zharfanug/tclaude
+# tclaude v1.5.0 - https://github.com/zharfanug/tclaude
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import base64
@@ -912,7 +912,7 @@ def zn_get(url, timeout=15, max_bytes=256 << 20, headers=None):
 # Run by the shell part of tclaude (never by hand): python3 - CMD ARGS
 #   add NAME [PATH] [-p PROFILE] [-- CLAUDE_ARGS...]
 #   rm NAME | ls | status [NAME] | restore [NAME...] | save
-#   restart [-f] NAME | history [COUNT|all]
+#   restart [-f] NAME [-p PROFILE] | history [COUNT|all]
 #   resume ID [-n NAME] [-p PROFILE] [-- CLAUDE_ARGS...]
 #   run       the service: restore sessions, keep their records fresh, bot
 #   check     getMe with the configured token: prints @username
@@ -1467,16 +1467,16 @@ def cmd_ls(conf, for_bot=False):
         if st == 'closed' and not rec.get('closed'):
             continue        # forgotten
         rows.append((name, short(rec['path']), rec.get('profile') or '-', st, when(rec.get('created')),
-                     rec.get('url') or '-'))
+                     rec.get('sid') or '-', rec.get('url') or '-'))
     if not rows:
         return cmd_ls(conf, for_bot)
     if for_bot:
         out = []
-        for name, path, prof, st, created, url in rows:
+        for name, path, prof, st, created, sid, url in rows:
             out.append('• %s: %s, %s%s' % (name, st, path, ', ' + prof if prof != '-' else '')
-                       + ('\n  %s' % url if url != '-' else ''))
+                       + ''.join('\n  %s' % x for x in (sid, url) if x != '-'))
         return 'Sessions:\n' + '\n'.join(out)
-    return table(rows, ('NAME', 'FOLDER', 'PROFILE', 'STATE', 'CREATED', 'REMOTE CONTROL'))
+    return table(rows, ('NAME', 'FOLDER', 'PROFILE', 'STATE', 'CREATED', 'CLAUDE ID', 'REMOTE CONTROL'))
 
 def cmd_status_one(conf, name):
     check_name(name)
@@ -1654,16 +1654,21 @@ def exit_claude(name):
 
 def cmd_restart(conf, args):
     """Exit Claude and start it again with the current settings, in the same
-    conversation."""
+    conversation; -p PROFILE also gives the session that profile."""
+    args, profile = take_profile(args)
     force = '-f' in args
     args = [a for a in args if a != '-f']
     if len(args) != 1:
-        raise Fail('Usage: restart [-f] NAME')
+        raise Fail('Usage: restart [-f] NAME [-p PROFILE]')
     name = args[0]
     check_name(name)
     rec = records().get(name)
     if rec is None:
         raise Fail('No tclaude session named %s (see: tclaude ls)' % name)
+    old = rec.get('profile') or ''
+    profile = profile or old
+    if profile != old:
+        check_start(profile)    # can take a while: before looking at what Claude does
     st, pid, meta = session_state(name, rec)
     if st == 'closed' and not rec.get('closed'):
         raise Fail('%s was closed (its tmux session ended), so tclaude forgot it' % name)
@@ -1675,7 +1680,7 @@ def cmd_restart(conf, args):
     if pid and meta.get('status') in ('busy', 'shell') and not force:
         raise Fail('%s is working; wait until it is done, or stop its work with: restart -f %s' % (name, name))
     extra = session_extra(conf, rec)
-    new = session_args(conf, profile_args(name, rec.get('profile') or '') + extra)
+    new = session_args(conf, profile_args(name, profile) + extra)
     if pid:
         update_record(name, starting=int(time.time()))
         try:
@@ -1683,7 +1688,7 @@ def cmd_restart(conf, args):
         except Fail:
             update_record(name, starting=0)
             raise
-    update_record(name, args=new, extra=extra)
+    update_record(name, args=new, extra=extra, profile=profile)
     return cmd_restore(conf, [name])
 
 # ------------------------------------------------------------------ history
@@ -2180,10 +2185,10 @@ BOT_HELP = """tclaude: Claude Code sessions in tmux, with Remote Control
 /add NAME [PATH] [-p PROFILE]: start a session (PATH inside the base folder, default: the base folder)
    -p browser: with a Chromium window and the chrome-devtools MCP (logins shared by all browser sessions)
 /rm NAME: end Claude and its tmux session
-/ls: list sessions
+/ls: list sessions, with their conversation ids
 /status NAME: details of one session, with its last messages
 /restore [NAME]: bring back stopped sessions
-/restart [-f] NAME: restart Claude with the current settings, same conversation (-f: even if it is working)
+/restart [-f] NAME [-p PROFILE]: restart Claude with the current settings, same conversation (-f: even if it is working; -p browser: also give it a browser)
 /history [COUNT]: past conversations, with their ids
 /resume ID [-n NAME] [-p PROFILE]: open a past conversation in a new session (default: its old name)
 /save: save the state of every session now
@@ -2465,7 +2470,7 @@ Usage: $TOOL_NAME add NAME [PATH] [-p PROFILE] [-- CLAUDE_FLAGS...]
        $TOOL_NAME ls
        $TOOL_NAME status [NAME]
        $TOOL_NAME restore [NAME...]
-       $TOOL_NAME restart [-f] NAME
+       $TOOL_NAME restart [-f] NAME [-p PROFILE]
        $TOOL_NAME history [COUNT|all]
        $TOOL_NAME resume ID [-n NAME] [-p PROFILE] [-- CLAUDE_FLAGS...]
        $TOOL_NAME save
@@ -2486,7 +2491,7 @@ Sessions:
                     profile, logins shared by all browser sessions) and the
                     chrome-devtools MCP server; needs chromium and npx
   rm NAME           End Claude and the tmux session NAME
-  ls                List sessions
+  ls                List sessions, with their Claude conversation ids
   status            Service, bot settings and sessions
   status NAME       Details of a session: folder, state, conversation,
                     Remote Control link, last prompt and reply
@@ -2497,7 +2502,8 @@ Sessions:
   restart NAME      Exit Claude and start it again in the same conversation,
                     with the current settings (permission mode, model,
                     effort, flags). Refused while Claude is working; -f
-                    restarts it anyway
+                    restarts it anyway. -p browser: also give the session
+                    a browser, as for add
   history [COUNT]   Past conversations, newest first: id, name, folder, last
                     message, session it is open in (default 20, or 'all')
   resume ID         Open a past conversation in a new session, in its own
@@ -2560,6 +2566,7 @@ Examples:
   $TOOL_NAME add scratch /tmp/x -- --model sonnet
   $TOOL_NAME status api
   $TOOL_NAME resume 445f254a -n api2 -p browser
+  $TOOL_NAME restart api -p browser
   $TOOL_NAME rm api
 EOF
 }

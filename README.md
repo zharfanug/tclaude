@@ -8,8 +8,8 @@ Started api in ~/repo/my-api
 Remote Control: https://claude.ai/code/session_01AbC...
 
 $ tclaude ls
-NAME  FOLDER          STATE           CREATED           REMOTE CONTROL
-api   ~/repo/my-api   running (idle)  2026-12-09 22:00  https://claude.ai/code/session_01AbC...
+NAME  FOLDER         PROFILE  STATE           CREATED           CLAUDE ID                             REMOTE CONTROL
+api   ~/repo/my-api  -        running (idle)  2026-12-09 22:00  445f254a-3c1d-4e8b-9a70-5d2f6b8c1e94  https://claude.ai/code/session_01AbC...
 ```
 
 ## Install
@@ -54,7 +54,7 @@ tclaude rm NAME
 tclaude ls
 tclaude status [NAME]
 tclaude restore [NAME...]
-tclaude restart [-f] NAME
+tclaude restart [-f] NAME [-p PROFILE]
 tclaude history [COUNT|all]
 tclaude resume ID [-n NAME] [-p PROFILE] [-- CLAUDE_FLAGS...]
 tclaude save
@@ -66,11 +66,11 @@ tclaude start | stop
 |---|---|
 | `add NAME [PATH]` | Start tmux session `NAME` in `PATH` running `claude -n NAME --remote-control NAME`, and print the Remote Control link. A `PATH` that doesn't start with `/` is inside the base folder; no `PATH` means the base folder. Flags after `--` are passed to `claude`, on top of the configured ones (a `--permission-mode`, `--model` or `--effort` given there wins). `-p browser` gives the session a browser, see [Browser profile](#browser-profile) |
 | `rm NAME` | End Claude and the tmux session `NAME` |
-| `ls` | List sessions: folder, profile, state, when created, Remote Control link |
+| `ls` | List sessions: folder, profile, state, when created, Claude conversation id, Remote Control link |
 | `status` | The service, bot settings and sessions |
 | `status NAME` | Details of one session: folder, state, Claude process, conversation id, Remote Control link, permission mode, last prompt and last reply |
 | `restore [NAME...]` | Bring back sessions lost to a reboot, as they were: tmux with Claude (resuming its conversation), or the tmux shell alone if Claude wasn't running. With `NAME`, also starts Claude again in an open session where it has exited |
-| `restart NAME` | Exit Claude and start it again in the same conversation, with the current settings (permission mode, model, effort, Claude flags). Flags given to `add` after `--` and the profile are kept. Refused while Claude is working or a command it started still runs; `-f` restarts it anyway |
+| `restart NAME` | Exit Claude and start it again in the same conversation, with the current settings (permission mode, model, effort, Claude flags). Flags given to `add` after `--` and the profile are kept. Refused while Claude is working or a command it started still runs; `-f` restarts it anyway. `-p browser` also gives the session a browser |
 | `history [COUNT]` | Past conversations, newest first: id, name, folder, last message, the session each is open in (`other`: a Claude not started by tclaude) and what it's about. Shows 20, `COUNT`, or `all` |
 | `resume ID` | Open a past conversation in a new session, in the folder it belongs to. The first characters of the id are enough (at least 4). `-n NAME` names the session (default: the conversation's old name), `-p browser` gives it a browser, and flags after `--` go to `claude` |
 | `save` | Save the state of every session now, e.g. right before a reboot. The service does it every 2 minutes |
@@ -124,10 +124,10 @@ With a bot token and chat id set, the service answers these commands in that cha
 |---|---|
 | `/add NAME [PATH] [-p PROFILE]` | Start a session; replies with the Remote Control link. `-p browser`: with a browser |
 | `/rm NAME` | End a session |
-| `/ls` | List sessions |
+| `/ls` | List sessions, with their conversation ids |
 | `/status NAME` | Details of a session, with its last prompt and reply |
 | `/restore [NAME]` | Bring back stopped sessions |
-| `/restart [-f] NAME` | Restart Claude with the current settings, in the same conversation |
+| `/restart [-f] NAME [-p PROFILE]` | Restart Claude with the current settings, in the same conversation. `-p browser`: also give it a browser |
 | `/history [COUNT]` | Past conversations with their ids: 10, or up to 15 |
 | `/resume ID [-n NAME] [-p PROFILE]` | Open a past conversation in a new session |
 | `/save` | Save the state of every session now |
@@ -151,6 +151,8 @@ To set it up:
 ## Browser profile
 
 `tclaude add NAME [PATH] -p browser` (or `/add NAME [PATH] -p browser` in Telegram) starts a session that can use a web browser:
+
+To give an existing session a browser, keeping its conversation: `tclaude restart NAME -p browser` (or `/restart NAME -p browser`).
 
 - One Chromium is shared by all browser sessions, with its own profile in `~/.local/tclaude/browser/profile`. Sites you log in to there are logged in for every browser session.
 - Each session gets its own window. Its first tab is titled `tclaude: NAME`.
